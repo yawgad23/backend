@@ -202,6 +202,22 @@ async function currentSearchingRides() {
   }
 }
 
+/** Recover one matching request for this waived caller; never dispatch for other Drivers. */
+async function recoverWaivedDriverOffer(driverId: string, driverProfile: Record<string, any>) {
+  if (!(await readEligibleDriverCommissionWaiver(driverId, driverProfile))) return;
+  const presence = await adminFirestore.get('driver_presence', driverId);
+  if (!isOnlineWithFreshLocation(presence)) return;
+  // Dispatch already imports this router's category/fee helpers. Load it only
+  // at request time so the API entrypoint does not create an ESM init cycle.
+  const { dispatchNextDriverRideOffer, isWaivedDriverOfferRecoveryDue } = await import('./driverOfferDispatch');
+  const { driverOfferRecipients } = await import('./driverOfferPush');
+  const rides = await currentSearchingRides();
+  const matching = rides.find((ride) => isWaivedDriverOfferRecoveryDue(ride)
+    && driverOfferRecipients(ride, [{ ...driverProfile, id: driverId, user_id: driverId }]).includes(driverId)
+    && driverOfferRecipients(ride, [{ ...presence, id: driverId, user_id: driverId }]).includes(driverId));
+  if (matching) return dispatchNextDriverRideOffer(String(matching.id), { waiverRecoveryDriverId: driverId });
+}
+
 export function receiptEmail(value: unknown) {
   const email = String(value || '').trim().toLowerCase();
   // Phone-auth-only Firebase accounts can have an internal placeholder email.
@@ -695,7 +711,7 @@ export const driverTrips = router({
     // A Driver may review only a server-targeted offer. This direct equality
     // query deliberately avoids the former shared searching-ride scan, which
     // could expose the same request to several Drivers at once.
-    const recentRides = await adminFirestore.list(
+    let recentRides = await adminFirestore.list(
       ADMIN_COLLECTIONS.RIDES,
       { offered_driver_id: input.driverId },
       null,
@@ -713,6 +729,20 @@ export const driverTrips = router({
         return expiresAt !== null && currentTime >= expiresAt;
       })
       .map((ride) => adminFirestore.expireTargetedSearchingRideOffer(String(ride.id), input.driverId)));
+    if (!recentRides.some((ride) => ride.offered_driver_id === input.driverId
+      && driverCanReviewOffer(ride, input.driverId))) {
+      try {
+        // Background functions may still have the old fee gate during an
+        // API-only release. Only an active waived caller recovers one eligible
+        // search; details still come exclusively from the targeted query.
+        const recovered = await recoverWaivedDriverOffer(input.driverId, driverProfile);
+        if (recovered?.dispatched) recentRides = await adminFirestore.list(
+          ADMIN_COLLECTIONS.RIDES, { offered_driver_id: input.driverId }, null, 'desc', 5,
+        );
+      } catch (error) {
+        console.error('[DriverOffers] Waived Driver polling recovery failed:', error);
+      }
+    }
     const nearbyOffers = recentRides
       .filter((ride) => ride.status === 'searching' && !ride.driver_id)
       .filter((ride) => !isRideSearchExpired(ride))

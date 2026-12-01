@@ -10,15 +10,16 @@ vi.mock('firebase-admin/auth', () => ({ getAuth: () => ({ verifyIdToken: mocks.v
 vi.mock('./hubtel', () => ({ chargeDriverCommission: mocks.charge, transactionStatusCheck: mocks.providerStatus,
   getMomoChannel: () => 'mtn-gh', getCommissionReference: () => 'reference', chargeRiderWalletTopUp: vi.fn() }));
 vi.mock('./adminDriverVerification', async (original) => ({ ...(await original<typeof import('./adminDriverVerification')>()), readAdminDriverReview: mocks.review }));
-vi.mock('./liveActivities', () => ({ sendRideLiveActivityUpdate: vi.fn(async () => ({})), sendDriverLocationLiveActivityUpdates: vi.fn(async () => ({})) }));
+vi.mock('./liveActivities', () => ({ registerLiveActivityRoutes: vi.fn(), sendRideLiveActivityUpdate: vi.fn(async () => ({})), sendDriverLocationLiveActivityUpdates: vi.fn(async () => ({})) }));
 vi.mock('./liveRouteMetrics', () => ({ refreshDriverActiveRideRoutes: vi.fn(async () => ({})) }));
-vi.mock('./email', () => ({ sendTripReceiptEmail: vi.fn(async () => false), sendVerificationEmail: vi.fn() }));
+vi.mock('./email', () => ({ sendTripReceiptEmail: vi.fn(async () => false), sendVerificationEmail: vi.fn(), sendPasswordResetEmail: vi.fn() }));
 
-import { registerAdminAccountRoutes } from './adminAccountRoutes';
+import { createApp } from './app';
 import { createAdministratorAccessProof } from './adminAccessCode';
 import { adminFirestore } from './firebaseAdmin';
 import { appRouter } from './routers';
 import { checkPaidToday, driverFinance, driverOperations, driverTrips, hasCurrentPlatformFee } from './driverRouters';
+import { makeRideQuoteSnapshot } from './rideQuotes';
 import { router } from './trpc';
 import { dispatchNextDriverRideOffer } from './driverOfferDispatch';
 import { assertDriverCommissionWaiverFeeGateInTransaction, changeDriverCommissionWaiver, driverCommissionWaiverInput, DRIVER_COMMISSION_WAIVER_DURATION_MS,
@@ -119,13 +120,13 @@ function seedOffer() {
 let server: ReturnType<ReturnType<typeof express>['listen']>;
 let origin: string;
 beforeAll(async () => {
-  const app = express(); app.use(express.json()); registerAdminAccountRoutes(app);
+  const app = createApp();
   server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
   origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
 afterAll(async () => { await new Promise<void>((resolve) => server.close(() => resolve())); });
-afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(instant); vi.clearAllMocks();
   store = new Map(); nextId = attempts = 0; failCommit = false; beforeCommit = beforeTransaction = null;
@@ -133,6 +134,8 @@ beforeEach(() => {
   vi.stubEnv('ADMIN_DASHBOARD_PIN', 'test-code'); vi.stubEnv('DRIVER_PLATFORM_FEE_GATE_ENABLED', 'true'); vi.stubEnv('DRIVER_FEE_TEST_BYPASS_DRIVER_IDS', '');
   mocks.verify.mockImplementation(async (token: string) => {
     if (token === 'bad') throw new Error('bad token');
+    if (token === 'driver') return { uid, email: null };
+    if (token === 'rider') return { uid: 'rider-1', email: 'rider@example.com' };
     return { uid: 'admin-uid', email: token === 'nonadmin' ? 'nonadmin@example.com' : admin };
   });
   mocks.charge.mockResolvedValue({ success: true, status: 'pending', transactionId: 'provider-tx' });
@@ -417,5 +420,314 @@ describe('long-lived Driver paid access after waiver expiry', () => {
     })).resolves.toBe('allowed');
     expect(record('daily_commissions', 'zzz-current-paid')).toEqual(currentPayment);
     expect(mocks.charge).not.toHaveBeenCalled();
+  });
+});
+
+/** No pre-targeted card: emulate requests missed by the old background fee gate. */
+function seedRecoveryRide(extra: Record<string, any> = {}, rideId = 'ride-1') {
+  put('driver_commission_waivers', uid, waiver());
+  put('driver_presence', uid, approved());
+  put('rides', rideId, { status: 'searching', category: 'standard', rider_id: 'rider-1',
+    created_at: new Date().toISOString(), search_started_at: new Date().toISOString(),
+    search_expires_at: new Date(Date.now() + 5 * 60_000).toISOString(),
+    pickup: { lat: 5.6037, lng: -0.187 }, driver_id: null, offered_driver_id: null,
+    driver_offer_attempt: 0, ...extra });
+}
+async function pollRecovery(driverId = uid, token: string | null = 'driver') {
+  const response = await fetch(`${origin}/api/trpc/driverTrips.availableOffers?input=${encodeURIComponent(JSON.stringify({ json: { driverId } }))}`,
+    { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+  const body = await response.json() as any;
+  return { status: response.status, offers: body.result?.data?.json?.offers, body };
+}
+function searchingReads(spy: { mock: { calls: Parameters<typeof adminFirestore.list>[] } }) {
+  return spy.mock.calls.filter(([collection, filters]) => collection === 'rides' && filters?.status === 'searching');
+}
+
+describe('API-only waived Driver offer dispatch recovery', () => {
+  it('authenticated existing API poll discovers and leases an untargeted request, then accepts without payment', async () => {
+    seedRecoveryRide();
+    const beforeWaiver = structuredClone(record('driver_commission_waivers'));
+    const result = await pollRecovery();
+    expect(result.status).toBe(200); expect(result.offers).toHaveLength(1);
+    expect(record('rides', 'ride-1')).toMatchObject({ offered_driver_id: uid, driver_id: null,
+      driver_offer_attempt: 1, driver_offer_status: 'pending', offered_to_driver_ids: [uid] });
+    expect(record('driver_commission_waivers')).toEqual(beforeWaiver);
+    const accepted = await caller().driverTrips.respondToOffer({ driverId: uid, rideId: 'ride-1', decision: 'accept' });
+    expect(accepted.ride?.driver_id).toBe(uid);
+    expect(mocks.charge).not.toHaveBeenCalled(); expect(mocks.providerStatus).not.toHaveBeenCalled();
+    expect([...store.keys()].filter((key) => key.startsWith('daily_commissions/'))).toHaveLength(0);
+  });
+  it('ends old no-candidate backoff immediately rather than starving behind the unchanged scheduler', async () => {
+    seedRecoveryRide({ driver_offer_status: 'waiting_for_eligible_driver', driver_offer_retry_at: new Date(instant + 60_000).toISOString() });
+    expect((await pollRecovery()).offers).toHaveLength(1);
+    expect(record('rides', 'ride-1')?.driver_offer_retry_at).toBeNull();
+  });
+  it.each([
+    ['absent', null], ['revoked', { ...waiver(), status: 'revoked', revokedAt: new Date(instant).toISOString() }],
+    ['expired', { ...waiver(), grantedAt: new Date(instant - DRIVER_COMMISSION_WAIVER_DURATION_MS).toISOString(), expiresAt: new Date(instant).toISOString() }],
+    ['future', { ...waiver(), grantedAt: new Date(instant + 1000).toISOString(), expiresAt: new Date(instant + 1000 + DRIVER_COMMISSION_WAIVER_DURATION_MS).toISOString() }],
+    ['malformed', { ...waiver(), durationDays: 365 }],
+  ])('no %s active server waiver means no new recovery even with normal fee access', async (_label, value) => {
+    seedRecoveryRide();
+    if (value) put('driver_commission_waivers', uid, value); else store.delete(`driver_commission_waivers/${uid}`);
+    vi.stubEnv('DRIVER_PLATFORM_FEE_GATE_ENABLED', 'false');
+    put('driver_profiles', uid, approved({ driverCommissionWaiver: waiver(), driver_commission_waiver: waiver() }));
+    const before = structuredClone(store); const list = vi.spyOn(adminFirestore, 'list');
+    expect((await pollRecovery()).offers).toEqual([]); expect(searchingReads(list)).toHaveLength(0);
+    expect(attempts).toBe(0); expect(store).toEqual(before);
+  });
+  it('ordinary real-paid Driver polling never performs the new searching scan or changes offers', async () => {
+    seedRecoveryRide(); store.delete(`driver_commission_waivers/${uid}`);
+    put('daily_commissions', 'real-paid', { driver_id: uid, status: 'paid', amount: 5,
+      confirmed_paid_at: new Date(instant).toISOString(), access_expires_at: new Date(instant + 24 * 3600000).toISOString() });
+    const before = structuredClone(store); const list = vi.spyOn(adminFirestore, 'list');
+    expect((await pollRecovery()).offers).toEqual([]); expect(searchingReads(list)).toHaveLength(0);
+    expect(attempts).toBe(0); expect(store).toEqual(before);
+  });
+  it.each([
+    { approval_status: 'pending' }, { approval_status: 'rejected' }, { account_status: 'inactive' },
+    { account_status: 'suspended' }, { blocked: true }, { role: 'rider' },
+    { is_online: false, availability_status: 'offline' }, { availability_status: 'busy' },
+    { current_location: { latitude: 5.604, longitude: -0.1872, recorded_at: new Date(instant - 180_001).toISOString() } },
+  ])('ineligible/offline/stale authoritative Driver %j never starts recovery', async (state) => {
+    seedRecoveryRide(); put('driver_profiles', uid, approved(state));
+    const before = structuredClone(store); const list = vi.spyOn(adminFirestore, 'list');
+    expect((await pollRecovery()).offers).toEqual([]); expect(searchingReads(list)).toHaveLength(0);
+    expect(attempts).toBe(0); expect(store).toEqual(before);
+  });
+  it.each([null, { is_online: false, availability_status: 'offline' }, { availability_status: 'busy' },
+    { current_location: { latitude: 5.604, longitude: -0.1872, recorded_at: new Date(instant - 180_001).toISOString() } }])(
+    'missing/offline/stale public presence %j cannot initiate a searching scan', async (state) => {
+      seedRecoveryRide();
+      if (state) put('driver_presence', uid, approved(state)); else store.delete(`driver_presence/${uid}`);
+      const before = structuredClone(store); const list = vi.spyOn(adminFirestore, 'list');
+      expect((await pollRecovery()).offers).toEqual([]); expect(searchingReads(list)).toHaveLength(0);
+      expect(attempts).toBe(0); expect(store).toEqual(before);
+    });
+  it.each([
+    { category: 'okada' }, { pickup: { lat: 6.6, lng: -0.187 } }, { declined_by_driver_ids: [uid] },
+    { offered_to_driver_ids: [uid] }, { driver_id: 'assigned-driver' }, { status: 'cancelled' },
+    { search_expires_at: new Date(instant).toISOString() },
+    { driver_offer_status: 'declined', driver_offer_retry_at: new Date(instant + 60_000).toISOString() },
+  ])('unmatched/excluded/assigned/terminal/expired request %j is untouched', async (state) => {
+    seedRecoveryRide(state); const before = structuredClone(store);
+    expect((await pollRecovery()).offers).toEqual([]); expect(attempts).toBe(0); expect(store).toEqual(before);
+  });
+  it.each(['profile', 'presence'])('applies distance preferences from %s before attempting dispatch', async (source) => {
+    seedRecoveryRide({ distance_km: 2 });
+    put(source === 'profile' ? 'driver_profiles' : 'driver_presence', uid, approved({ preferences: { longTripsOnly: true } }));
+    const before = structuredClone(store);
+    expect((await pollRecovery()).offers).toEqual([]); expect(attempts).toBe(0); expect(store).toEqual(before);
+  });
+  it('at most one matching lease is created per poll; subsequent polls leave it and other searches untouched', async () => {
+    seedRecoveryRide({}, 'ride-1'); seedRecoveryRide({}, 'ride-2'); seedRecoveryRide({ category: 'okada' }, 'ride-3');
+    const list = vi.spyOn(adminFirestore, 'list');
+    expect((await pollRecovery()).offers).toHaveLength(1); const after = structuredClone(store);
+    expect((await pollRecovery()).offers).toHaveLength(1); expect(store).toEqual(after);
+    expect(record('rides', 'ride-2')?.offered_driver_id).toBeNull(); expect(record('rides', 'ride-3')?.offered_driver_id).toBeNull();
+    expect(searchingReads(list)).toHaveLength(1);
+    expect(searchingReads(list)[0].slice(1)).toEqual([{ status: 'searching' }, 'created_at', 'desc', 80]);
+    expect(list.mock.calls.some(([collection, filters]) => collection === 'driver_presence' && Object.keys(filters || {}).length === 0)).toBe(false);
+  });
+  it('concurrent duplicate API polls commit one lease, not two offers or attempts', async () => {
+    seedRecoveryRide();
+    const results = await Promise.all([pollRecovery(), pollRecovery()]);
+    expect(results.every((result) => result.status === 200)).toBe(true);
+    expect(record('rides', 'ride-1')).toMatchObject({ offered_driver_id: uid, driver_offer_attempt: 1, offered_to_driver_ids: [uid] });
+  });
+  it('another Driver valid lease is never overwritten, including with no-candidate status or retry metadata', async () => {
+    seedRecoveryRide({ offered_driver_id: 'other', driver_offer_attempt: 1, driver_offer_status: 'waiting_for_eligible_driver',
+      driver_offer_expires_at: new Date(instant + 60_000).toISOString(), driver_offer_retry_at: null });
+    const before = structuredClone(store);
+    expect((await pollRecovery()).offers).toEqual([]); expect(store).toEqual(before); expect(attempts).toBe(0);
+  });
+  it('expired other-Driver lease is handed off while preserving prior recipients and overall search deadline', async () => {
+    seedRecoveryRide({ offered_driver_id: 'other', offered_to_driver_ids: ['other'], driver_offer_attempt: 1,
+      driver_offer_expires_at: new Date(instant - 1).toISOString() });
+    const searchExpiry = record('rides', 'ride-1')?.search_expires_at;
+    expect((await pollRecovery()).offers).toHaveLength(1);
+    expect(record('rides', 'ride-1')).toMatchObject({ offered_driver_id: uid, offered_to_driver_ids: ['other', uid],
+      driver_offer_attempt: 2, search_expires_at: searchExpiry });
+  });
+  it.each(['beforeTransaction', 'retry'])('revoke at %s prevents any recovery write even with normal bypass access', async (boundary) => {
+    seedRecoveryRide(); vi.stubEnv('DRIVER_PLATFORM_FEE_GATE_ENABLED', 'false');
+    const rideBefore = structuredClone(record('rides', 'ride-1'));
+    const revoke = () => put('driver_commission_waivers', uid, { ...waiver(), status: 'revoked', revokedAt: new Date().toISOString() });
+    if (boundary === 'retry') beforeCommit = revoke; else beforeTransaction = revoke;
+    expect((await pollRecovery()).offers).toEqual([]); expect(record('rides', 'ride-1')).toEqual(rideBefore);
+    expect(attempts).toBe(boundary === 'retry' ? 2 : 1);
+  });
+  it('exact waiver expiry at lease transaction blocks recovery', async () => {
+    vi.setSystemTime(instant + DRIVER_COMMISSION_WAIVER_DURATION_MS - 1);
+    put('driver_profiles', uid, approved()); seedRecoveryRide();
+    const before = structuredClone(record('rides', 'ride-1'));
+    beforeTransaction = () => vi.setSystemTime(instant + DRIVER_COMMISSION_WAIVER_DURATION_MS);
+    expect((await pollRecovery()).offers).toEqual([]); expect(record('rides', 'ride-1')).toEqual(before);
+  });
+  it.each([
+    ['approval', () => put('driver_profiles', uid, approved({ approval_status: 'rejected' }))],
+    ['profile offline', () => put('driver_profiles', uid, approved({ is_online: false, availability_status: 'offline' }))],
+    ['presence offline', () => put('driver_presence', uid, approved({ is_online: false, availability_status: 'offline' }))],
+    ['profile category', () => put('driver_profiles', uid, approved({ ride_categories: ['comfort'] }))],
+    ['presence moved', () => put('driver_presence', uid, approved({ current_location: { latitude: 6.6, longitude: -0.187, recorded_at: new Date().toISOString() } }))],
+    ['excluded', () => put('rides', 'ride-1', { ...record('rides', 'ride-1'), declined_by_driver_ids: [uid] })],
+    ['search expiry', () => put('rides', 'ride-1', { ...record('rides', 'ride-1'), search_expires_at: new Date().toISOString() })],
+    ['assigned', () => put('rides', 'ride-1', { ...record('rides', 'ride-1'), driver_id: 'other' })],
+    ['other valid lease', () => put('rides', 'ride-1', { ...record('rides', 'ride-1'), offered_driver_id: 'other',
+      driver_offer_attempt: 1, driver_offer_expires_at: new Date(instant + 60_000).toISOString() })],
+  ])('%s changing during commit forces transaction retry and prevents a new caller lease', async (_label, change) => {
+    seedRecoveryRide(); beforeCommit = change;
+    expect((await pollRecovery()).offers).toEqual([]); expect(attempts).toBe(2);
+    expect(record('rides', 'ride-1')?.offered_driver_id).not.toBe(uid);
+    expect(record('rides', 'ride-1')?.driver_offer_attempt || 0).toBe(_label === 'other valid lease' ? 1 : 0);
+  });
+  it.each([['anonymous', null, uid, 401], ['invalid token', 'bad', uid, 401], ['foreign identity', 'driver', 'other', 403]] as const)(
+    '%s HTTP polling cannot trigger dispatch', async (_label, token, target, status) => {
+      seedRecoveryRide(); const before = structuredClone(store);
+      expect((await pollRecovery(target, token)).status).toBe(status); expect(store).toEqual(before); expect(attempts).toBe(0);
+    });
+  it('transaction failure leaves the search unchanged and polling returns safely for a later retry', async () => {
+    seedRecoveryRide(); const before = structuredClone(record('rides', 'ride-1')); failCommit = true;
+    expect((await pollRecovery()).offers).toEqual([]); expect(record('rides', 'ride-1')).toEqual(before);
+    failCommit = false; expect((await pollRecovery()).offers).toHaveLength(1);
+  });
+});
+
+const bookingPickup = { lat: 5.6037, lng: -0.187, name: 'Pickup', address: 'Pickup Accra' };
+const bookingDestination = { lat: 5.6501, lng: -0.1952, name: 'Destination', address: 'Destination Accra' };
+function seedBooking() {
+  put('rider_profiles', 'rider-1', { user_id: 'rider-1', full_name: 'Ama Mensah', email: 'rider@example.com', phone: '0241234567' });
+  const quote = makeRideQuoteSnapshot({ riderId: 'rider-1', category: 'standard',
+    route: { pickup: bookingPickup, destination: bookingDestination, distanceKm: 7, durationMinutes: 20 },
+    fareRate: { baseFare: 10, pricePerKm: 3, pricePerMinute: 0.5, minFare: 16.5, bookingFee: 2.5, isActive: true }, surgeMultiplier: 1 });
+  put('ride_quotes', 'booking-quote-1', quote);
+  put('driver_commission_waivers', uid, waiver()); put('driver_presence', uid, approved());
+  put('push_devices', 'driver-device', { uid, role: 'driver', active: true, token: 'ExponentPushToken[driver-token]' });
+  return quote;
+}
+async function requestBooking(extra: Record<string, any> = {}, token: string | null = 'rider') {
+  const response = await fetch(`${origin}/api/rides/request`, { method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify({ riderId: 'rider-1', riderName: 'Ama Mensah', riderPhone: '0241234567', category: 'standard',
+      pickup: bookingPickup, destination: bookingDestination, payment: 'cash', distance: 999, duration: 999,
+      quoteId: 'booking-quote-1', ...extra }) });
+  return { status: response.status, body: await response.json() as any };
+}
+function captureOfferPush() {
+  const localFetch = globalThis.fetch;
+  const push = vi.fn(async (_url: any, _options: any) => ({ ok: true, json: async () => ({ data: [{ status: 'ok' }] }) } as Response));
+  vi.spyOn(globalThis, 'fetch').mockImplementation((url, options) => {
+    if (String(url) === 'https://exp.host/--/api/v2/push/send') return push(url, options);
+    if (!String(url).startsWith(origin)) throw new Error('Unexpected external test request');
+    return localFetch(url, options);
+  });
+  return push;
+}
+
+describe('API-only initial authenticated Rider request dispatch', () => {
+  it('commits the real quote/ride then leases and pushes to a waived Driver without any Driver poll', async () => {
+    const quote = seedBooking(); const push = captureOfferPush(); const list = vi.spyOn(adminFirestore, 'list');
+    const result = await requestBooking(); expect(result.status).toBe(201); expect(result.body.success).toBe(true);
+    const rideId = result.body.ride.id;
+    expect(record('rides', rideId)).toMatchObject({ offered_driver_id: uid, driver_id: null, driver_offer_attempt: 1,
+      fare: quote.quoted_fare, quote_id: 'booking-quote-1', payment: 'cash', status: 'searching' });
+    expect(record('ride_quotes', 'booking-quote-1')).toMatchObject({ status: 'consumed', ride_id: rideId, quoted_fare: quote.quoted_fare });
+    expect(push).toHaveBeenCalledOnce(); expect(JSON.parse(String(push.mock.calls[0][1]?.body))[0]).toMatchObject({
+      to: 'ExponentPushToken[driver-token]', data: { type: 'ride_offer', rideId } });
+    expect(searchingReads(list)).toHaveLength(0);
+    expect(mocks.charge).not.toHaveBeenCalled(); expect(mocks.providerStatus).not.toHaveBeenCalled();
+    expect([...store.keys()].filter((key) => key.startsWith('daily_commissions/') || key.startsWith('wallet_transactions/'))).toHaveLength(0);
+  });
+  it.each([{ approval_status: 'pending' }, { account_status: 'suspended' }, { is_online: false, availability_status: 'offline' },
+    { ride_categories: ['comfort'] }, { current_location: { latitude: 6.6, longitude: -0.187, recorded_at: new Date(instant).toISOString() } }])(
+    'initial dispatch never leases/pushes an ineligible Driver %j but still returns committed booking', async (state) => {
+      seedBooking(); put('driver_profiles', uid, approved(state)); put('driver_presence', uid, approved(state));
+      const push = captureOfferPush(); const result = await requestBooking();
+      expect(result.status).toBe(201); expect(record('ride_quotes', 'booking-quote-1')?.status).toBe('consumed');
+      expect(record('rides', result.body.ride.id)?.offered_driver_id).toBeNull(); expect(push).not.toHaveBeenCalled();
+    });
+  it.each(['absent', 'revoked', 'expired'])('initial dispatch respects %s waiver and never fabricates payment', async (state) => {
+    seedBooking();
+    // Independent unpaid identities cannot inherit an earlier test's real-paid
+    // Driver cache; production intentionally retains that cache for 60 seconds.
+    const unpaidUid = `unpaid-booking-driver-${state}`;
+    store.delete(`driver_presence/${uid}`);
+    put('driver_presence', unpaidUid, approved({ user_id: unpaidUid }));
+    put('driver_profiles', unpaidUid, approved({ user_id: unpaidUid }));
+    if (state !== 'absent') put('driver_commission_waivers', unpaidUid, state === 'revoked' ? { ...waiver(), status: 'revoked', revokedAt: new Date().toISOString() }
+      : { ...waiver(), grantedAt: new Date(instant - DRIVER_COMMISSION_WAIVER_DURATION_MS).toISOString(), expiresAt: new Date(instant).toISOString() });
+    const push = captureOfferPush(); const result = await requestBooking();
+    expect(result.status).toBe(201); expect(record('rides', result.body.ride.id)?.offered_driver_id).toBeNull();
+    expect(push).not.toHaveBeenCalled(); expect(mocks.charge).not.toHaveBeenCalled();
+  });
+  it('a real paid Driver retains initial dispatch and push without a waiver', async () => {
+    seedBooking(); store.delete(`driver_commission_waivers/${uid}`);
+    put('daily_commissions', 'paid', { driver_id: uid, status: 'paid', amount: 5,
+      confirmed_paid_at: new Date(instant).toISOString(), access_expires_at: new Date(instant + 24 * 3600000).toISOString() });
+    const push = captureOfferPush(); const result = await requestBooking();
+    expect(result.status).toBe(201); expect(record('rides', result.body.ride.id)?.offered_driver_id).toBe(uid); expect(push).toHaveBeenCalledOnce();
+  });
+  it('a create-trigger lease winning before the API dispatch transaction remains unchanged with no duplicate push', async () => {
+    seedBooking(); const push = captureOfferPush(); let triggerLease: Record<string, any> | undefined;
+    // The first transaction consumes the quote; simulate the old trigger after
+    // that commit and before the independent API dispatch transaction starts.
+    beforeCommit = () => { beforeTransaction = () => {
+      const rideEntry = [...store.entries()].find(([key]) => key.startsWith('rides/'))!;
+      triggerLease = { ...rideEntry[1].data, offered_driver_id: 'other-paid-driver', offered_to_driver_ids: ['other-paid-driver'],
+        driver_offer_attempt: 1, driver_offer_status: 'pending', driver_offer_expires_at: new Date(instant + 60_000).toISOString() };
+      put('rides', rideEntry[0].split('/')[1], triggerLease);
+    }; };
+    const result = await requestBooking(); expect(result.status).toBe(201);
+    expect(record('rides', result.body.ride.id)).toEqual(triggerLease); expect(push).not.toHaveBeenCalled();
+  });
+  it('waiver revoke before initial lease transaction prevents background push without failing committed booking', async () => {
+    seedBooking(); const push = captureOfferPush();
+    beforeCommit = () => { beforeTransaction = () => put('driver_commission_waivers', uid, { ...waiver(), status: 'revoked', revokedAt: new Date().toISOString() }); };
+    const result = await requestBooking(); expect(result.status).toBe(201);
+    expect(record('rides', result.body.ride.id)?.offered_driver_id).toBeNull(); expect(push).not.toHaveBeenCalled();
+    expect(record('ride_quotes', 'booking-quote-1')?.status).toBe('consumed');
+  });
+  it('dispatch transaction failure cannot fail or roll back a committed quote/booking', async () => {
+    const quote = seedBooking(); const push = captureOfferPush();
+    beforeCommit = () => { beforeTransaction = () => { failCommit = true; }; };
+    const result = await requestBooking(); expect(result.status).toBe(201); expect(result.body.success).toBe(true);
+    expect(record('rides', result.body.ride.id)).toMatchObject({ quote_id: 'booking-quote-1', fare: quote.quoted_fare, driver_id: null });
+    expect(record('ride_quotes', 'booking-quote-1')).toMatchObject({ status: 'consumed', ride_id: result.body.ride.id });
+    expect(push).not.toHaveBeenCalled();
+  });
+  it('push failure cannot fail a committed booking and its persisted offer lease', async () => {
+    seedBooking(); const push = captureOfferPush(); push.mockRejectedValueOnce(new Error('push unavailable'));
+    const result = await requestBooking(); expect(result.status).toBe(201); expect(result.body.success).toBe(true);
+    expect(record('rides', result.body.ride.id)?.offered_driver_id).toBe(uid);
+    expect(record('ride_quotes', 'booking-quote-1')?.status).toBe('consumed');
+  });
+  it.each([['anonymous', null, {}, 401], ['invalid auth', 'bad', {}, 401], ['foreign rider', 'rider', { riderId: 'other' }, 403],
+    ['missing quote', 'rider', { quoteId: 'missing-quote' }, 409], ['mismatched quote', 'rider', { category: 'comfort' }, 409]] as const)(
+    '%s request cannot create a lease or push', async (_label, token, extra, status) => {
+      seedBooking(); const push = captureOfferPush();
+      expect((await requestBooking(extra, token)).status).toBe(status);
+      expect([...store.keys()].filter((key) => key.startsWith('rides/'))).toHaveLength(0);
+      expect(record('ride_quotes', 'booking-quote-1')?.status).toBe('open'); expect(push).not.toHaveBeenCalled();
+    });
+  it('quote replay cannot create a duplicate booking or initial push', async () => {
+    seedBooking(); const push = captureOfferPush();
+    expect((await requestBooking()).status).toBe(201); expect((await requestBooking()).status).toBe(409);
+    expect([...store.keys()].filter((key) => key.startsWith('rides/'))).toHaveLength(1); expect(push).toHaveBeenCalledOnce();
+  });
+});
+
+describe('initial request versus unchanged background fee gate', () => {
+  it('API dispatch overrides old-trigger no-candidate backoff and sends first waived-Driver push without polling', async () => {
+    seedBooking(); const push = captureOfferPush();
+    beforeCommit = () => { beforeTransaction = () => {
+      const entry = [...store.entries()].find(([key]) => key.startsWith('rides/'))!;
+      put('rides', entry[0].split('/')[1], { ...entry[1].data, offered_driver_id: null,
+        driver_offer_status: 'waiting_for_eligible_driver', driver_offer_expires_at: null,
+        driver_offer_retry_at: new Date(instant + 60_000).toISOString() });
+    }; };
+    const result = await requestBooking(); expect(result.status).toBe(201);
+    expect(record('rides', result.body.ride.id)).toMatchObject({ offered_driver_id: uid, driver_offer_attempt: 1,
+      driver_offer_status: 'pending', driver_offer_retry_at: null });
+    expect(push).toHaveBeenCalledOnce(); expect(record('ride_quotes', 'booking-quote-1')?.status).toBe('consumed');
   });
 });

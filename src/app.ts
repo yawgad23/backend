@@ -1095,6 +1095,17 @@ export function createApp(): Express {
         console.error('[RideEvents] Unable to record ride request:', eventError);
       }
 
+      // API-only releases must not depend on an older background function's
+      // fee gate for the first offer/push. The booking/quote/payment commit is
+      // already authoritative; dispatch failure never turns it into a failed
+      // booking. The helper preserves any lease won by the create trigger.
+      try {
+        const { dispatchNextDriverRideOffer } = await import('./driverOfferDispatch');
+        await dispatchNextDriverRideOffer(String(ride.id), { initialRequest: true });
+      } catch (dispatchError) {
+        console.error('[DriverOffers] Initial request dispatch failed after booking commit:', dispatchError);
+      }
+
       res.status(201).json({
         success: true,
         // Stored geometry uses Firestore-safe point objects. The established
