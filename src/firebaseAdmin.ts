@@ -27,6 +27,8 @@ import {
   driverPlatformFeePaymentDecision,
 } from './commissionLedger';
 import { legacyBookedStopsPatch } from './legacyTripStops';
+import { DRIVER_COMMISSION_WAIVERS_COLLECTION, isCommissionWaiverEligibleDriver, visibleDriverCommissionWaiver, type DriverCommissionWaiver } from './driverCommissionWaiver';
+import { readDriverProfileAuthority } from './driverApproval';
 
 // ─── App singleton ────────────────────────────────────────────────────────────
 
@@ -281,12 +283,19 @@ export const adminFirestore = {
     created: boolean;
     decision: 'charge_required' | 'active' | 'processing';
     record: Record<string, any>;
-  }> {
+  } | { created: false; decision: 'waived'; waiver: DriverCommissionWaiver }> {
     return withFirestoreErrorHandling(`createDriverPlatformFeeCharge(${driverId})`, async () => {
       const db = getDb();
       const lockRef = db.collection('driver_platform_fee_locks').doc(driverId);
       const commissionRef = db.collection(ADMIN_COLLECTIONS.DAILY_COMMISSION).doc();
       return db.runTransaction(async (transaction) => {
+        const waiverSnapshot = await transaction.get(db.collection(DRIVER_COMMISSION_WAIVERS_COLLECTION).doc(driverId));
+        const waiver = visibleDriverCommissionWaiver(waiverSnapshot.data());
+        if (waiver?.active) {
+          const authority = await readDriverProfileAuthority(driverId, transaction, db);
+          const currentWaiver = visibleDriverCommissionWaiver(waiverSnapshot.data());
+          if (isCommissionWaiverEligibleDriver(authority.profile) && currentWaiver?.active) return { created: false as const, decision: 'waived' as const, waiver: currentWaiver };
+        }
         const driverFeesQuery = db.collection(ADMIN_COLLECTIONS.DAILY_COMMISSION)
           .where('driver_id', '==', driverId)
           .limit(100);

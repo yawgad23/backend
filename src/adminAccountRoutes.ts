@@ -17,6 +17,7 @@ import { requiredAccountFullName } from './riderIdentity';
 import { driverApprovalState } from './driverApproval';
 import { DriverManifestError, type DriverDocumentManifest } from './driverDocumentManifest';
 import { AdminDriverVerificationError, decideAdminDriverApproval, readAdminDriverReview } from './adminDriverVerification';
+import { changeDriverCommissionWaiver, DriverCommissionWaiverError, readDriverCommissionWaiver, type DriverCommissionWaiver } from './driverCommissionWaiver';
 
 type AccountRole = 'rider' | 'driver';
 
@@ -349,7 +350,7 @@ export function sortProfilesNewestFirst(profiles: Array<Record<string, any>>) {
   return [...profiles].sort((first, second) => profileActivityTime(second) - profileActivityTime(first));
 }
 
-function normalizedProfile(profile: Record<string, any>, accountRole: AccountRole) {
+function normalizedProfile(profile: Record<string, any>, accountRole: AccountRole, waiver: DriverCommissionWaiver | null = null) {
   const userId = profileUserId(profile);
   return {
     profileId: profile.id,
@@ -386,6 +387,7 @@ function normalizedProfile(profile: Record<string, any>, accountRole: AccountRol
     driverFeeBypass: accountRole === 'driver'
       ? visibleDriverFeeBypass(profile, new Date().toISOString().slice(0, 10))
       : null,
+    driverCommissionWaiver: accountRole === 'driver' ? waiver : null,
     documents: accountRole === 'driver'
       ? {
           profilePhoto: profile.profile_photo_url || profile.photo_url || profile.avatar_url || null,
@@ -403,9 +405,9 @@ function normalizedProfile(profile: Record<string, any>, accountRole: AccountRol
 }
 
 /** Review display URLs must come from strict manifest validation, never aliases. */
-function normalizedDriverReview(profile: Record<string, any>, manifest: DriverDocumentManifest) {
+async function normalizedDriverReview(profile: Record<string, any>, manifest: DriverDocumentManifest) {
   return {
-    ...normalizedProfile(profile, 'driver'),
+    ...normalizedProfile(profile, 'driver', await readDriverCommissionWaiver(profileUserId(profile))),
     approvalStatus: driverApprovalState(profile),
     rejectionReason: typeof profile.rejection_reason === 'string' ? profile.rejection_reason : null,
     documentRevision: manifest.documentRevision,
@@ -661,7 +663,9 @@ export function registerAdminAccountRoutes(app: Express) {
             }
           }))
         : [...unique.values()];
-      response.json({ accounts: profiles.map((record) => normalizedProfile(record, accountRole)) });
+      response.set('Cache-Control', 'no-store');
+      response.json({ accounts: await Promise.all(profiles.map(async (record) => normalizedProfile(record, accountRole,
+        accountRole === 'driver' ? await readDriverCommissionWaiver(profileUserId(record)) : null))) });
     } catch (error) {
       console.error('[Admin accounts] Failed to list accounts:', error);
       response.status(503).json({ error: 'Accounts are temporarily unavailable. Please refresh.' });
@@ -816,6 +820,12 @@ export function registerAdminAccountRoutes(app: Express) {
           decisionReason: event.decision_reason || null,
           reviewedDocumentRevision: event.reviewed_document_revision || null,
           exception: event.exception || null,
+          commissionWaiver: event.commission_waiver_granted_at ? {
+            durationDays: event.commission_waiver_duration_days,
+            grantedAt: event.commission_waiver_granted_at,
+            expiresAt: event.commission_waiver_expires_at,
+            reason: event.commission_waiver_reason,
+          } : null,
           createdAt: event.created_date || null,
         })),
       });
@@ -836,7 +846,7 @@ export function registerAdminAccountRoutes(app: Express) {
     }
     try {
       const review = await readAdminDriverReview(userId);
-      response.json({ account: normalizedDriverReview(review.profile, review.manifest), manifest: review.manifest });
+      response.json({ account: await normalizedDriverReview(review.profile, review.manifest), manifest: review.manifest });
     } catch (error) { driverReviewError(response, error); }
   });
 
@@ -852,9 +862,32 @@ export function registerAdminAccountRoutes(app: Express) {
 
     try {
       const confirmed = await decideAdminDriverApproval(userId, adminEmail, request.body || {});
-      response.json({ account: normalizedDriverReview(confirmed.profile, confirmed.reviewedManifest),
+      response.json({ account: await normalizedDriverReview(confirmed.profile, confirmed.reviewedManifest),
         documentRevision: confirmed.documentRevision });
     } catch (error) { driverReviewError(response, error); }
+  });
+
+  app.patch('/api/admin/drivers/:userId/commission-waiver', async (request: Request, response: Response) => {
+    response.set('Cache-Control', 'no-store');
+    const administrator = await requireAdministrator(request, response);
+    if (!administrator) return;
+    const userId = validUserId(request.params.userId);
+    if (!userId) {
+      response.status(400).json({ error: 'A valid Driver account is required.' });
+      return;
+    }
+    try {
+      const result = await changeDriverCommissionWaiver(userId, administrator, request.body);
+      response.json({ success: true, changed: result.changed,
+        account: normalizedProfile(result.profile, 'driver', result.waiver) });
+    } catch (error) {
+      if (error instanceof DriverCommissionWaiverError) {
+        response.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      console.error('[Admin commission waiver] Operation unavailable.');
+      response.status(503).json({ error: 'The commission waiver could not be updated. Please refresh.', code: 'COMMISSION_WAIVER_UNAVAILABLE' });
+    }
   });
 
   /**

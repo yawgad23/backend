@@ -24,6 +24,7 @@ import {
   buildRiderWalletTopUpPayment,
 } from './riderWalletTopUp';
 import { currentDriverPlatformFeeAccess } from './commissionLedger';
+import { driverCommissionWaiverChargeResponse, driverCommissionWaiverFeeStatus, readEligibleDriverCommissionWaiver, type DriverCommissionWaiver } from './driverCommissionWaiver';
 
 function hasDriverFeeTestBypass(driverId: string) {
   return String(process.env.DRIVER_FEE_TEST_BYPASS_DRIVER_IDS || '')
@@ -45,6 +46,9 @@ type DriverFeeCheck = {
   adminFeeBypassGranted?: boolean;
   allDriversFeeBypassGranted?: boolean;
   bypassDate?: string;
+  waived?: boolean;
+  adminCommissionWaiverGranted?: boolean;
+  driverCommissionWaiver?: DriverCommissionWaiver;
 };
 
 const DRIVER_FEE_CHECK_CACHE_MS = 14_000;
@@ -80,6 +84,8 @@ async function recentDriverFeeRecords(driverId: string) {
 
 async function currentDriverFeeCheck(driverId: string): Promise<DriverFeeCheck> {
   const today = new Date().toISOString().split('T')[0];
+  const waiver = await readEligibleDriverCommissionWaiver(driverId);
+  if (waiver) return driverCommissionWaiverFeeStatus(waiver);
   // This lookup deliberately precedes the per-Driver cache. An administrator
   // can therefore revoke a global pass immediately, without a stale client
   // status keeping a Driver through the fee gate.
@@ -328,6 +334,8 @@ export const appRouter = router({
         date: z.string().optional(),
       }))
       .mutation(async ({ input }) => {
+        const waiver = await readEligibleDriverCommissionWaiver(input.driverId);
+        if (waiver) return driverCommissionWaiverChargeResponse(waiver);
         // The client-supplied date is legacy display/audit data only. A server
         // timestamp governs both the payment record and the rolling window.
         const date = new Date().toISOString().split('T')[0];
@@ -353,6 +361,7 @@ export const appRouter = router({
           charge_method: 'hubtel_auto',
         });
 
+        if (reservation.decision === 'waived') return driverCommissionWaiverChargeResponse(reservation.waiver);
         if (!reservation.created) {
           const existing = reservation.record;
           if (reservation.decision === 'active') {
@@ -387,6 +396,8 @@ export const appRouter = router({
         // `chargeDriverCommission` applies one consistent Ghana MSISDN
         // normalization. Passing the original input here prevents a +233
         // value from becoming the invalid string "233+233...".
+        const currentWaiver = await readEligibleDriverCommissionWaiver(input.driverId);
+        if (currentWaiver) return driverCommissionWaiverChargeResponse(currentWaiver);
         const phone = input.momoNumber;
 
         const result = await chargeDriverCommission({
@@ -468,6 +479,8 @@ export const appRouter = router({
       }))
       .query(async ({ input }) => {
         const date = new Date().toISOString().split('T')[0];
+        const waiver = await readEligibleDriverCommissionWaiver(input.driverId);
+        if (waiver) return { driverId: input.driverId, date, clientReference: '', ...driverCommissionWaiverFeeStatus(waiver) };
         const records = await recentDriverFeeRecords(input.driverId);
         const access = currentDriverPlatformFeeAccess(records);
         const clientReference = access.record?.hubtel_reference || '';

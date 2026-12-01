@@ -34,6 +34,7 @@ import {
   currentDriverPlatformFeeAccess,
   liveDriverPlatformFeePayment,
 } from './commissionLedger';
+import { assertDriverCommissionWaiverFeeGateInTransaction, driverCommissionWaiverFeeStatus, isCommissionWaiverEligibleDriver, readDriverCommissionWaiver, readEligibleDriverCommissionWaiver } from './driverCommissionWaiver';
 
 const now = () => new Date().toISOString();
 const dateKey = () => now().slice(0, 10);
@@ -123,6 +124,7 @@ async function claimApprovedDriverOffer(rideId: string, driverId: string, data: 
         throw new Error('A next ride can only be queued while the assigned current trip is in progress.');
       }
     }
+    await assertDriverCommissionWaiverFeeGateInTransaction(transaction, driverId, currentProfile);
     const patch = {
       ...data,
       // Use the approved application read inside this transaction (and every
@@ -372,6 +374,9 @@ async function setDriverProfilePresence(driverId: string, patch: Record<string, 
     const canonical = await driverProfileInTransaction(transaction, driverId);
     if ((requireApproval || patch.is_online === true || patch.availability_status === 'online')
       && !isApprovedDriverProfile(canonical)) throw approvalRequiredError();
+    if (patch.is_online === true || patch.availability_status === 'online') {
+      await assertDriverCommissionWaiverFeeGateInTransaction(transaction, driverId, canonical);
+    }
     const safePatch = isApprovedDriverProfile(canonical)
       ? patch
       : { ...patch, ...profilePresencePatch('offline') };
@@ -423,6 +428,13 @@ export function canPassDriverPlatformFeeGate(
 }
 
 export async function hasCurrentPlatformFee(driverId: string, knownProfile?: Record<string, any> | null) {
+  // Never cache holiday entitlement; revocation and exact expiry are immediate.
+  const waiver = await readDriverCommissionWaiver(driverId);
+  if (waiver) {
+    const currentProfile = knownProfile ?? await profile(driverId);
+    if (!isCommissionWaiverEligibleDriver(currentProfile)) return false;
+    if (waiver.active && Date.now() < Date.parse(waiver.expiresAt)) return true;
+  }
   // Keep the offer listener aligned with the app's payment gate. When a test
   // environment explicitly disables the gate, offers are still allowed; in
   // production, a paid commission remains valid for 24 hours.
@@ -1290,6 +1302,7 @@ export const driverFinance = router({
       const today = dateKey();
       const access = currentDriverPlatformFeeAccess(fees);
       const pendingFee = liveDriverPlatformFeePayment(fees);
+      const waiver = await readEligibleDriverCommissionWaiver(input.driverId);
       const total = gross + tips;
       const savedGoal = await adminFirestore.get('driver_goals', `${input.driverId}_${period}`);
       const goal = savedGoal?.targetAmount
@@ -1321,6 +1334,7 @@ export const driverFinance = router({
           date: today,
           confirmedPaidAt: access.confirmedPaidAt,
           accessExpiresAt: access.accessExpiresAt,
+          ...(waiver ? driverCommissionWaiverFeeStatus(waiver) : {}),
         },
         trend: earningsTrend(completedRides),
         insights: {
@@ -1358,6 +1372,11 @@ export const driverSupport = router({
 
 export const checkPaidToday = driverProcedure(driverIdInput).query(async ({ input }) => {
   const date = dateKey();
+  const waiver = await readEligibleDriverCommissionWaiver(input.driverId);
+  if (waiver) {
+    const fee = await getDailyPlatformFee();
+    return { paid: true, amount: fee.amount, date, record: null, ...driverCommissionWaiverFeeStatus(waiver) };
+  }
   const records = await adminFirestore.list(ADMIN_COLLECTIONS.DAILY_COMMISSION, { driver_id: input.driverId }, null, 'desc', 100);
   const access = currentDriverPlatformFeeAccess(records);
   const fee = await getDailyPlatformFee();

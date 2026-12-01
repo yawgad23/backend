@@ -5,6 +5,7 @@ import { driverProfileForUserId, isApprovedDriverProfile } from './driverApprova
 import { driverProfileInTransaction, isOnlineWithFreshLocation } from './driverPresence';
 import { expiredRideSearchPatch, isRideSearchExpired } from './rideSearchExpiry';
 import { excludedDriverIdsForOffer, nextDriverOfferPatch, shouldDispatchDriverOffer, waitingForDriverOfferPatch } from './rideOfferLifecycle';
+import { assertDriverCommissionWaiverFeeGateInTransaction } from './driverCommissionWaiver';
 
 /**
  * Chooses one current nearby candidate and persists that choice before sending
@@ -59,6 +60,12 @@ export async function dispatchNextDriverRideOffer(rideId: string) {
         && driverCanServeRideCategory(currentProfile, currentRide.category)
         && isOnlineWithFreshLocation(currentPresence)
         && driverOfferRecipients(currentRide, [{ ...currentPresence, id: candidate.driverId, user_id: candidate.driverId }], Date.now()).includes(candidate.driverId)) {
+        try {
+          await assertDriverCommissionWaiverFeeGateInTransaction(transaction, candidate.driverId, currentProfile);
+        } catch (error) {
+          if (error instanceof Error && /waiver is no longer active|approved, active and unblocked/.test(error.message)) continue;
+          throw error;
+        }
         nextDriverId = candidate.driverId;
         break;
       }
