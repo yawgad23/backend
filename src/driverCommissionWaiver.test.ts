@@ -337,6 +337,54 @@ describe('mobile fee, caches and provider safety', () => {
     put('daily_commissions', 'processing', processing);
     expect((await http()).body.code).toBe('COMMISSION_PAYMENT_IN_PROGRESS'); expect(record('daily_commissions', 'processing')).toEqual(processing); expect(events()).toHaveLength(0);
   });
+  it.each(['processing', 'pending', 'initiated'])('grants past September %s request; mobile gate clears without ledger/provider mutation', async (status) => {
+    const historical = { driver_id: uid, status, amount: 0.1, date: '2026-09-26', submitted_at: '2026-09-26T13:18:15.033Z',
+      created_date: '2026-09-26T13:18:15.033Z', updated_date: '2026-09-26T13:19:12.287Z', hubtel_reference: 'historical-provider-reference' };
+    put('daily_commissions', 'historical-processing', historical);
+    expect((await caller().commission.checkPaidToday({ driverId: uid })).isPaid).toBe(false);
+    const result = await http(); expect(result.status).toBe(200);
+    expect(result.body.account.driverCommissionWaiver).toMatchObject({ active: true, expiresAt: expiry });
+    expect(await caller().commission.checkPaidToday({ driverId: uid })).toMatchObject({ isPaid: true, waived: true, confirmedPaidAt: null });
+    expect(await caller().commission.charge(input)).toMatchObject({ success: true, waived: true, amount: 0, commissionRecord: null });
+    expect(record('daily_commissions', 'historical-processing')).toEqual(historical);
+    expect([...store.keys()].filter((key) => key.startsWith('daily_commissions/'))).toEqual(['daily_commissions/historical-processing']);
+    expect(events()).toHaveLength(1); expect(mocks.charge).not.toHaveBeenCalled(); expect(mocks.providerStatus).not.toHaveBeenCalled();
+    await http({ enabled: false });
+    expect((await caller().commission.checkPaidToday({ driverId: uid })).isPaid).toBe(false);
+    expect(record('daily_commissions', 'historical-processing')).toEqual(historical);
+  });
+  it.each([-1, 0, 1])('respects the 48-hour pending boundary at offset %i ms', async (offset) => {
+    const processing = { driver_id: uid, status: 'processing', amount: 5, submitted_at: new Date(instant - 48 * 3600000 - offset).toISOString() };
+    put('daily_commissions', 'processing', processing);
+    expect((await http()).status).toBe(offset < 0 ? 409 : 200);
+    expect(record('daily_commissions', 'processing')).toEqual(processing);
+    expect(events()).toHaveLength(offset < 0 ? 0 : 1);
+  });
+  it.each([{}, { submitted_at: 'invalid' }, { submitted_at: '2026-09-26' },
+    { submitted_at: new Date(instant + 1).toISOString() }, { updated_date: '2026-09-26T13:18:15.033Z' }])(
+    'unknown or future processing initiation stays blocked %j', async (fields) => {
+      const processing = { driver_id: uid, status: 'processing', amount: 5, ...fields };
+      put('daily_commissions', 'processing', processing);
+      expect((await http()).body.code).toBe('COMMISSION_PAYMENT_IN_PROGRESS');
+      expect(record('driver_commission_waivers')).toBeUndefined(); expect(events()).toHaveLength(0);
+      expect(record('daily_commissions', 'processing')).toEqual(processing);
+    });
+  it('old creation fallback permits grant, but any live request among old rows still blocks', async () => {
+    put('daily_commissions', 'old', { driver_id: uid, status: 'pending', created_date: '2026-09-26T13:18:15.033Z' });
+    const fresh = { driver_id: uid, status: 'initiated', submitted_at: new Date(instant - 1000).toISOString() };
+    put('daily_commissions', 'fresh', fresh);
+    expect((await http()).body.code).toBe('COMMISSION_PAYMENT_IN_PROGRESS');
+    expect(record('daily_commissions', 'fresh')).toEqual(fresh); expect(events()).toHaveLength(0);
+    store.delete('daily_commissions/fresh'); expect((await http()).status).toBe(200);
+  });
+  it('stale record refreshed during grant commit retries and blocks the now-live request', async () => {
+    put('daily_commissions', 'processing', { driver_id: uid, status: 'processing', submitted_at: '2026-09-26T13:18:15.033Z' });
+    const fresh = { driver_id: uid, status: 'processing', amount: 5, submitted_at: new Date(instant).toISOString() };
+    beforeCommit = () => put('daily_commissions', 'processing', fresh);
+    expect((await http()).body.code).toBe('COMMISSION_PAYMENT_IN_PROGRESS'); expect(attempts).toBe(2);
+    expect(record('driver_commission_waivers')).toBeUndefined(); expect(events()).toHaveLength(0);
+    expect(record('daily_commissions', 'processing')).toEqual(fresh); expect(mocks.charge).not.toHaveBeenCalled();
+  });
   it('payment winning during grant commit conflicts and rejects grant without changing ledger', async () => {
     beforeCommit = () => put('daily_commissions', 'processing', { driver_id: uid, status: 'processing', amount: 5 });
     expect((await http()).body.code).toBe('COMMISSION_PAYMENT_IN_PROGRESS'); expect(attempts).toBe(2);

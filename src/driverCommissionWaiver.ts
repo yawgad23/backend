@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { Transaction } from 'firebase-admin/firestore';
 import { adminFirestore, ADMIN_COLLECTIONS, getAdminDb } from './firebaseAdmin';
 import { driverProfileForUserId, isApprovedDriverProfile, readDriverProfileAuthority } from './driverApproval';
-import { commissionLedgerStatus, currentDriverPlatformFeeAccess } from './commissionLedger';
+import { commissionLedgerStatus, currentDriverPlatformFeeAccess, isStaleDriverPlatformFeePayment } from './commissionLedger';
 import { isDriverFeeBypassActive } from './driverFeeBypass';
 import { GLOBAL_DRIVER_FEE_BYPASS_DOCUMENT, PLATFORM_SETTINGS_COLLECTION, isGlobalDriverFeeBypassActive } from './driverFeeGlobalBypass';
 
@@ -135,8 +135,13 @@ export async function changeDriverCommissionWaiver(driverId: string, actor: stri
       // The charge reservation reads this waiver doc; this query reads its
       // ledger reservation. Concurrent grant/charge commits therefore conflict
       // and retry. Never cancel, rewrite or call a provider on behalf of admin.
+      // A provably stale request outside the existing 48-hour window must not
+      // block a waiver forever. Uncertain timestamps still fail closed.
       const fees = await transaction.get(db.collection(ADMIN_COLLECTIONS.DAILY_COMMISSION).where('driver_id', '==', driverId));
-      if (fees.docs.some((doc) => commissionLedgerStatus(doc.data().status) === 'processing')) {
+      if (fees.docs.some((doc) => {
+        const record = doc.data();
+        return commissionLedgerStatus(record.status) === 'processing' && !isStaleDriverPlatformFeePayment(record, nowMs);
+      })) {
         throw new DriverCommissionWaiverError(409, 'COMMISSION_PAYMENT_IN_PROGRESS', 'A commission payment is still processing. Resolve it before granting a waiver.');
       }
     } else if (!current || current.status === 'revoked') {

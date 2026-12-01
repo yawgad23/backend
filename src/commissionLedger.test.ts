@@ -5,6 +5,7 @@ import {
   currentDriverPlatformFeeAccess,
   driverPlatformFeePaymentDecision,
   filterCommissionLedger,
+  isStaleDriverPlatformFeePayment,
   summarizeCommissionLedger,
 } from './commissionLedger';
 
@@ -155,5 +156,38 @@ describe('Driver platform fee rolling access window', () => {
       admin_override: true,
       admin_override_at: '2026-10-16T14:30:00.000Z',
     }], '2026-10-16T15:00:00.000Z').isPaid).toBe(false);
+  });
+});
+
+describe('processing-request age evidence for waiver grants', () => {
+  const start = '2026-09-26T13:18:15.033Z';
+  const boundary = Date.parse(start) + 48 * 60 * 60 * 1000;
+  const pending = { status: 'processing', submitted_at: start, amount: 0.1 };
+  it.each(['processing', 'pending', 'initiated', ' Pending '])('uses exact 48-hour boundary for %s without changing provider status', (status) => {
+    const record = { ...pending, status };
+    const before = structuredClone(record);
+    expect(isStaleDriverPlatformFeePayment(record, boundary - 1)).toBe(false);
+    expect(isStaleDriverPlatformFeePayment(record, boundary)).toBe(true);
+    expect(isStaleDriverPlatformFeePayment(record, new Date(boundary + 1))).toBe(true);
+    expect(record).toEqual(before);
+  });
+  it.each(['paid', 'confirmed', 'failed', 'cancelled', 'unknown'])('never reclassifies %s as stale processing', (status) => {
+    expect(isStaleDriverPlatformFeePayment({ ...pending, status }, boundary)).toBe(false);
+  });
+  it.each([
+    {}, { submitted_at: 'invalid' }, { submitted_at: '2026-09-26' },
+    { submitted_at: '2026-12-01T16:00:00.000Z' },
+    { updated_date: start }, { date: '2026-09-26' },
+  ])('fails closed for unknown/date-only/future initiation %j', (fields) => {
+    expect(isStaleDriverPlatformFeePayment({ status: 'processing', ...fields }, boundary)).toBe(false);
+  });
+  it('reuses creation fallback and timestamp formats, never generic update time', () => {
+    expect(isStaleDriverPlatformFeePayment({ status: 'processing', created_date: start }, boundary)).toBe(true);
+    expect(isStaleDriverPlatformFeePayment({ status: 'processing', submitted_at: 'invalid', created_date: start }, boundary)).toBe(true);
+    expect(isStaleDriverPlatformFeePayment({ ...pending, submitted_at: new Date(start) }, boundary)).toBe(true);
+    expect(isStaleDriverPlatformFeePayment({ ...pending, submitted_at: { toDate: () => new Date(start) } }, boundary)).toBe(true);
+    expect(isStaleDriverPlatformFeePayment({ ...pending, updated_date: new Date(boundary).toISOString() }, boundary)).toBe(true);
+    expect(isStaleDriverPlatformFeePayment({ ...pending, created_date: new Date(boundary).toISOString() }, boundary)).toBe(true);
+    expect(isStaleDriverPlatformFeePayment(pending, 'invalid')).toBe(false);
   });
 });

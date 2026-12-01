@@ -166,6 +166,22 @@ function processingStartedAt(record: CommissionLedgerRecord): number | null {
   return Number.isFinite(time) ? time : null;
 }
 
+/**
+ * Whether a processing request is provably outside its existing 48-hour window.
+ * This is an age decision only, not a provider status or a ledger mutation.
+ * Unknown/future initiation times fail closed for administrator waiver grants.
+ */
+export function isStaleDriverPlatformFeePayment(
+  record: CommissionLedgerRecord,
+  now: Date | number | string = Date.now(),
+): boolean {
+  if (commissionLedgerStatus(record.status) !== 'processing') return false;
+  const startedAt = processingStartedAt(record);
+  const nowMs = serverTime(now);
+  return startedAt !== null && Number.isFinite(nowMs)
+    && nowMs >= startedAt && nowMs - startedAt >= DRIVER_PLATFORM_FEE_PROCESSING_WINDOW_MS;
+}
+
 /** Returns one still-live USSD request without trusting mobile input. */
 export function liveDriverPlatformFeePayment(
   records: CommissionLedgerRecord[],
