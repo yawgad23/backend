@@ -10,6 +10,8 @@ export const DRIVER_COMMISSION_WAIVERS_COLLECTION = 'driver_commission_waivers';
 export const DRIVER_COMMISSION_WAIVER_DURATION_DAYS = 30 as const;
 export const DRIVER_COMMISSION_WAIVER_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
 export const DEFAULT_DRIVER_COMMISSION_WAIVER_REASON = 'Driver recruitment — 30-day commission waiver';
+export const GLOBAL_DRIVER_COMMISSION_WAIVER_DOCUMENT = 'driver_commission_waiver_all_drivers';
+export const GLOBAL_DRIVER_COMMISSION_WAIVER_SCOPE = 'all_approved_drivers' as const;
 
 export type DriverCommissionWaiver = {
   active: boolean;
@@ -22,7 +24,10 @@ export type DriverCommissionWaiver = {
   grantedBy: string;
   revokedAt?: string | null;
   revokedBy?: string | null;
+  scope?: typeof GLOBAL_DRIVER_COMMISSION_WAIVER_SCOPE;
 };
+
+export type GlobalDriverCommissionWaiver = DriverCommissionWaiver & { scope: typeof GLOBAL_DRIVER_COMMISSION_WAIVER_SCOPE };
 
 export const driverCommissionWaiverInput = z.object({
   enabled: z.boolean(),
@@ -76,13 +81,50 @@ export async function readDriverCommissionWaiver(driverId: string): Promise<Driv
   return visibleDriverCommissionWaiver(await adminFirestore.get(DRIVER_COMMISSION_WAIVERS_COLLECTION, driverId));
 }
 
+/** Only the platform_settings global document, never profile or client fields. */
+export function visibleGlobalDriverCommissionWaiver(record: Record<string, any> | null | undefined, nowMs = Date.now()): GlobalDriverCommissionWaiver | null {
+  if (record?.scope !== GLOBAL_DRIVER_COMMISSION_WAIVER_SCOPE) return null;
+  const waiver = visibleDriverCommissionWaiver(record, nowMs);
+  return waiver ? { ...waiver, scope: GLOBAL_DRIVER_COMMISSION_WAIVER_SCOPE } : null;
+}
+
+export async function readGlobalDriverCommissionWaiver(): Promise<GlobalDriverCommissionWaiver | null> {
+  return visibleGlobalDriverCommissionWaiver(await adminFirestore.get(PLATFORM_SETTINGS_COLLECTION, GLOBAL_DRIVER_COMMISSION_WAIVER_DOCUMENT));
+}
+
+export async function readDriverCommissionWaivers(driverId: string) {
+  const [personal, global] = await Promise.all([readDriverCommissionWaiver(driverId), readGlobalDriverCommissionWaiver()]);
+  return { personal, global };
+}
+
+/** Prefer the later eligible expiry; a global grant never overwrites a personal one. */
+export function eligibleDriverCommissionWaiver(personal: DriverCommissionWaiver | null, global: GlobalDriverCommissionWaiver | null,
+  profile: Record<string, any> | null | undefined, nowMs = Date.now()): DriverCommissionWaiver | null {
+  if (!isCommissionWaiverEligibleDriver(profile)) return null;
+  const candidates = [visibleDriverCommissionWaiver(personal, nowMs), visibleGlobalDriverCommissionWaiver(global, nowMs)]
+    .filter((waiver): waiver is DriverCommissionWaiver => Boolean(waiver?.active));
+  // Keep global scope when selected; the personal reader deliberately excludes it.
+  return candidates.sort((a, b) => Date.parse(b.expiresAt) - Date.parse(a.expiresAt) || Number(Boolean(b.scope)) - Number(Boolean(a.scope)))[0] || null;
+}
+
+/** Both docs must be read even when absent, before ANY transaction writes. */
+export async function readDriverCommissionWaiversInTransaction(transaction: Transaction, driverId: string) {
+  const db = getAdminDb();
+  const [personalSnapshot, globalSnapshot] = await Promise.all([
+    transaction.get(db.collection(DRIVER_COMMISSION_WAIVERS_COLLECTION).doc(driverId)),
+    transaction.get(db.collection(PLATFORM_SETTINGS_COLLECTION).doc(GLOBAL_DRIVER_COMMISSION_WAIVER_DOCUMENT)),
+  ]);
+  return { personalSnapshot, globalSnapshot,
+    personal: visibleDriverCommissionWaiver(personalSnapshot.data()),
+    global: visibleGlobalDriverCommissionWaiver(globalSnapshot.data()) };
+}
+
 /** Uncached on every entitlement/charge check. Never read profile waiver fields. */
 export async function readEligibleDriverCommissionWaiver(driverId: string, knownProfile?: Record<string, any> | null): Promise<DriverCommissionWaiver | null> {
-  const waiver = await readDriverCommissionWaiver(driverId);
-  if (!waiver?.active) return null;
+  const { personal, global } = await readDriverCommissionWaivers(driverId);
+  if (!personal?.active && !global?.active) return null;
   const profile = knownProfile === undefined ? await driverProfileForUserId(driverId) : knownProfile;
-  const current = visibleDriverCommissionWaiver(waiver);
-  return isCommissionWaiverEligibleDriver(profile) && current?.active ? current : null;
+  return eligibleDriverCommissionWaiver(personal, global, profile);
 }
 
 export function driverCommissionWaiverFeeStatus(waiver: DriverCommissionWaiver) {
@@ -96,6 +138,10 @@ export function driverCommissionWaiverFeeStatus(waiver: DriverCommissionWaiver) 
     remainingMs: waiver.remainingMs,
     validityLabel: 'Driver commission waived by an administrator for 30 days; no payment collected.',
     driverCommissionWaiver: waiver,
+    ...(waiver.scope === GLOBAL_DRIVER_COMMISSION_WAIVER_SCOPE ? {
+      allDriversCommissionWaiverGranted: true,
+      globalDriverCommissionWaiver: waiver as GlobalDriverCommissionWaiver,
+    } : {}),
   };
 }
 
@@ -175,6 +221,56 @@ export async function changeDriverCommissionWaiver(driverId: string, actor: stri
   });
 }
 
+/** One common 30-day window, atomic with append-only audit and the entire payment-reservation query. */
+export async function changeGlobalDriverCommissionWaiver(actor: string, body: unknown) {
+  const parsed = driverCommissionWaiverInput.safeParse(body);
+  if (!parsed.success) throw new DriverCommissionWaiverError(400, 'INVALID_COMMISSION_WAIVER_INPUT', 'Use only enabled:boolean and an optional reason (3–500 characters); a grant requires a reason.');
+  const input = parsed.data;
+  const db = getAdminDb();
+  const ref = db.collection(PLATFORM_SETTINGS_COLLECTION).doc(GLOBAL_DRIVER_COMMISSION_WAIVER_DOCUMENT);
+  const eventRef = db.collection('account_lifecycle_events').doc();
+  return db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(ref);
+    const nowMs = Date.now();
+    const timestamp = new Date(nowMs).toISOString();
+    const current = visibleGlobalDriverCommissionWaiver(snapshot.data(), nowMs);
+    if (input.enabled) {
+      if (current?.active) throw new DriverCommissionWaiverError(409, 'COMMISSION_WAIVER_ALREADY_ACTIVE', 'The current all-Driver commission waiver is still active. It has not been extended.');
+      // Status aliases are normalized in memory. No status filter or arbitrary
+      // limit may hide a recent/uncertain reservation anywhere in the ledger.
+      // Charge reservations read this SAME doc before writes, serializing both
+      // race orders. Historical 48h-stale rows are ignored, never mutated.
+      const fees = await transaction.get(db.collection(ADMIN_COLLECTIONS.DAILY_COMMISSION));
+      if (fees.docs.some((doc) => {
+        const record = doc.data();
+        return commissionLedgerStatus(record.status) === 'processing' && !isStaleDriverPlatformFeePayment(record, nowMs);
+      })) throw new DriverCommissionWaiverError(409, 'COMMISSION_PAYMENT_IN_PROGRESS', 'A Driver commission payment is still processing. Resolve it before granting the all-Driver waiver.');
+    } else if (!current || current.status === 'revoked') {
+      return { success: true as const, changed: false, globalDriverCommissionWaiver: current };
+    }
+    const record = input.enabled ? {
+      scope: GLOBAL_DRIVER_COMMISSION_WAIVER_SCOPE,
+      durationDays: DRIVER_COMMISSION_WAIVER_DURATION_DAYS,
+      status: 'active', grantedAt: timestamp,
+      expiresAt: new Date(nowMs + DRIVER_COMMISSION_WAIVER_DURATION_MS).toISOString(),
+      reason: input.reason!, grantedBy: actor, revokedAt: null, revokedBy: null,
+    } : { ...snapshot.data(), status: 'revoked', revokedAt: timestamp, revokedBy: actor };
+    transaction.set(ref, record);
+    transaction.set(eventRef, {
+      account_role: 'driver',
+      action: input.enabled ? 'all_driver_commission_waiver_granted' : 'all_driver_commission_waiver_revoked',
+      actor_type: 'administrator', actor_id: actor,
+      commission_waiver_scope: GLOBAL_DRIVER_COMMISSION_WAIVER_SCOPE,
+      commission_waiver_duration_days: DRIVER_COMMISSION_WAIVER_DURATION_DAYS,
+      commission_waiver_granted_at: record.grantedAt,
+      commission_waiver_expires_at: record.expiresAt,
+      commission_waiver_reason: input.reason || record.reason,
+      created_date: timestamp, updated_date: timestamp,
+    });
+    return { success: true as const, changed: true, globalDriverCommissionWaiver: visibleGlobalDriverCommissionWaiver(record, nowMs) };
+  });
+}
+
 /**
  * Recheck only the new holiday at online/Accept/offer-lease commit boundaries.
  * Accounts without this record keep the existing lifecycle and fee behavior.
@@ -183,10 +279,10 @@ export async function changeDriverCommissionWaiver(driverId: string, actor: stri
  */
 export async function assertDriverCommissionWaiverFeeGateInTransaction(transaction: Transaction, driverId: string, profile: Record<string, any> | null) {
   const db = getAdminDb();
-  const snapshot = await transaction.get(db.collection(DRIVER_COMMISSION_WAIVERS_COLLECTION).doc(driverId));
-  if (!snapshot.exists) return;
+  const { personalSnapshot, globalSnapshot: globalWaiverSnapshot, personal, global } = await readDriverCommissionWaiversInTransaction(transaction, driverId);
+  if (!personalSnapshot.exists && !globalWaiverSnapshot.exists) return;
   if (!isCommissionWaiverEligibleDriver(profile)) throw new Error('The Driver must be approved, active and unblocked.');
-  if (visibleDriverCommissionWaiver(snapshot.data())?.active) return;
+  if (eligibleDriverCommissionWaiver(personal, global, profile)) return;
   const environmentBypass = process.env.DRIVER_PLATFORM_FEE_GATE_ENABLED === 'false'
     || String(process.env.DRIVER_FEE_TEST_BYPASS_DRIVER_IDS || '').split(',').map((uid) => uid.trim()).includes(driverId);
   if (environmentBypass || isDriverFeeBypassActive(profile, new Date().toISOString().slice(0, 10))) return;

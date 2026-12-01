@@ -49,6 +49,8 @@ type DriverFeeCheck = {
   waived?: boolean;
   adminCommissionWaiverGranted?: boolean;
   driverCommissionWaiver?: DriverCommissionWaiver;
+  allDriversCommissionWaiverGranted?: boolean;
+  globalDriverCommissionWaiver?: DriverCommissionWaiver;
 };
 
 const DRIVER_FEE_CHECK_CACHE_MS = 14_000;

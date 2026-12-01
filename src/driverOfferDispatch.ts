@@ -5,7 +5,7 @@ import { driverProfileForUserId, isApprovedDriverProfile } from './driverApprova
 import { driverProfileInTransaction, isOnlineWithFreshLocation } from './driverPresence';
 import { expiredRideSearchPatch, isRideSearchExpired } from './rideSearchExpiry';
 import { excludedDriverIdsForOffer, nextDriverOfferPatch, shouldDispatchDriverOffer, waitingForDriverOfferPatch } from './rideOfferLifecycle';
-import { assertDriverCommissionWaiverFeeGateInTransaction, DRIVER_COMMISSION_WAIVERS_COLLECTION, isCommissionWaiverEligibleDriver, visibleDriverCommissionWaiver } from './driverCommissionWaiver';
+import { assertDriverCommissionWaiverFeeGateInTransaction, eligibleDriverCommissionWaiver, isCommissionWaiverEligibleDriver, readDriverCommissionWaiversInTransaction } from './driverCommissionWaiver';
 
 /** A newly eligible waived Driver may end a no-candidate backoff, never a valid lease. */
 export function isWaivedDriverOfferRecoveryDue(ride: Record<string, any>) {
@@ -76,11 +76,11 @@ export async function dispatchNextDriverRideOffer(rideId: string, options: { wai
       const presenceSnapshot = await transaction.get(db.collection('driver_presence').doc(candidate.driverId));
       const currentPresence = presenceSnapshot.exists ? presenceSnapshot.data() : null;
       if (recoveryDriverId) {
-        const waiverSnapshot = await transaction.get(db.collection(DRIVER_COMMISSION_WAIVERS_COLLECTION).doc(candidate.driverId));
+        const { personal, global } = await readDriverCommissionWaiversInTransaction(transaction, candidate.driverId);
         // No paid/bypass fallback may initiate this new recovery. Recheck both
         // application and public presence, and the server-owned waiver on retry.
         if (!isCommissionWaiverEligibleDriver(currentProfile) || !isOnlineWithFreshLocation(currentProfile)
-          || !visibleDriverCommissionWaiver(waiverSnapshot.data())?.active
+          || !eligibleDriverCommissionWaiver(personal, global, currentProfile)
           || !driverOfferRecipients(currentRide, [{ ...currentProfile, id: candidate.driverId, user_id: candidate.driverId }], Date.now()).includes(candidate.driverId)) continue;
       }
       if (isApprovedDriverProfile(currentProfile)

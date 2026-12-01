@@ -34,7 +34,7 @@ import {
   currentDriverPlatformFeeAccess,
   liveDriverPlatformFeePayment,
 } from './commissionLedger';
-import { assertDriverCommissionWaiverFeeGateInTransaction, driverCommissionWaiverFeeStatus, isCommissionWaiverEligibleDriver, readDriverCommissionWaiver, readEligibleDriverCommissionWaiver } from './driverCommissionWaiver';
+import { assertDriverCommissionWaiverFeeGateInTransaction, driverCommissionWaiverFeeStatus, eligibleDriverCommissionWaiver, isCommissionWaiverEligibleDriver, readDriverCommissionWaivers, readEligibleDriverCommissionWaiver } from './driverCommissionWaiver';
 
 const now = () => new Date().toISOString();
 const dateKey = () => now().slice(0, 10);
@@ -445,11 +445,11 @@ export function canPassDriverPlatformFeeGate(
 
 export async function hasCurrentPlatformFee(driverId: string, knownProfile?: Record<string, any> | null) {
   // Never cache holiday entitlement; revocation and exact expiry are immediate.
-  const waiver = await readDriverCommissionWaiver(driverId);
-  if (waiver) {
-    const currentProfile = knownProfile ?? await profile(driverId);
+  const { personal, global } = await readDriverCommissionWaivers(driverId);
+  if (personal || global) {
+    const currentProfile = knownProfile === undefined ? await profile(driverId) : knownProfile;
     if (!isCommissionWaiverEligibleDriver(currentProfile)) return false;
-    if (waiver.active && Date.now() < Date.parse(waiver.expiresAt)) return true;
+    if (eligibleDriverCommissionWaiver(personal, global, currentProfile)) return true;
   }
   // Keep the offer listener aligned with the app's payment gate. When a test
   // environment explicitly disables the gate, offers are still allowed; in

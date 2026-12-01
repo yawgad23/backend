@@ -27,7 +27,7 @@ import {
   driverPlatformFeePaymentDecision,
 } from './commissionLedger';
 import { legacyBookedStopsPatch } from './legacyTripStops';
-import { DRIVER_COMMISSION_WAIVERS_COLLECTION, isCommissionWaiverEligibleDriver, visibleDriverCommissionWaiver, type DriverCommissionWaiver } from './driverCommissionWaiver';
+import { eligibleDriverCommissionWaiver, readDriverCommissionWaiversInTransaction, type DriverCommissionWaiver } from './driverCommissionWaiver';
 import { readDriverProfileAuthority } from './driverApproval';
 
 // ─── App singleton ────────────────────────────────────────────────────────────
@@ -289,16 +289,14 @@ export const adminFirestore = {
       const lockRef = db.collection('driver_platform_fee_locks').doc(driverId);
       const commissionRef = db.collection(ADMIN_COLLECTIONS.DAILY_COMMISSION).doc();
       return db.runTransaction(async (transaction) => {
-        const waiverSnapshot = await transaction.get(db.collection(DRIVER_COMMISSION_WAIVERS_COLLECTION).doc(driverId));
-        const waiver = visibleDriverCommissionWaiver(waiverSnapshot.data());
-        if (waiver?.active) {
+        const { personal, global } = await readDriverCommissionWaiversInTransaction(transaction, driverId);
+        if (personal?.active || global?.active) {
           const authority = await readDriverProfileAuthority(driverId, transaction, db);
-          const currentWaiver = visibleDriverCommissionWaiver(waiverSnapshot.data());
-          if (isCommissionWaiverEligibleDriver(authority.profile) && currentWaiver?.active) return { created: false as const, decision: 'waived' as const, waiver: currentWaiver };
+          const waiver = eligibleDriverCommissionWaiver(personal, global, authority.profile);
+          if (waiver) return { created: false as const, decision: 'waived' as const, waiver };
         }
         const driverFeesQuery = db.collection(ADMIN_COLLECTIONS.DAILY_COMMISSION)
-          .where('driver_id', '==', driverId)
-          .limit(100);
+          .where('driver_id', '==', driverId);
         const [, driverFeesSnapshot] = await Promise.all([
           transaction.get(lockRef),
           transaction.get(driverFeesQuery),

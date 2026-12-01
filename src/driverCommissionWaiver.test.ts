@@ -23,7 +23,8 @@ import { makeRideQuoteSnapshot } from './rideQuotes';
 import { router } from './trpc';
 import { dispatchNextDriverRideOffer } from './driverOfferDispatch';
 import { assertDriverCommissionWaiverFeeGateInTransaction, changeDriverCommissionWaiver, driverCommissionWaiverInput, DRIVER_COMMISSION_WAIVER_DURATION_MS,
-  readDriverCommissionWaiver, visibleDriverCommissionWaiver } from './driverCommissionWaiver';
+  changeGlobalDriverCommissionWaiver, GLOBAL_DRIVER_COMMISSION_WAIVER_DOCUMENT, readDriverCommissionWaiversInTransaction,
+  readDriverCommissionWaiver, readEligibleDriverCommissionWaiver, readGlobalDriverCommissionWaiver, visibleDriverCommissionWaiver, visibleGlobalDriverCommissionWaiver } from './driverCommissionWaiver';
 
 const instant = Date.parse('2026-12-01T16:00:00.000Z');
 const uid = 'driver-1';
@@ -59,7 +60,7 @@ function docs(q: Query, source = store): any[] {
     .sort(([a], [b]) => a.localeCompare(b)).slice(0, q.cap)
     .map(([key]) => snapshot({ collection: q.collection, id: key.split('/')[1] }, source));
 }
-function query(collection: string, filters: Array<[string, any]> = [], cap = 500): any {
+function query(collection: string, filters: Array<[string, any]> = [], cap = Infinity): any {
   const q = { collection, filters, cap };
   return { ...q, where: (field: string, _op: string, value: any) => query(collection, [...filters, [field, value]], cap),
     orderBy: () => query(collection, filters, cap), limit: (limit: number) => query(collection, filters, limit),
@@ -777,5 +778,405 @@ describe('initial request versus unchanged background fee gate', () => {
     expect(record('rides', result.body.ride.id)).toMatchObject({ offered_driver_id: uid, driver_offer_attempt: 1,
       driver_offer_status: 'pending', driver_offer_retry_at: null });
     expect(push).toHaveBeenCalledOnce(); expect(record('ride_quotes', 'booking-quote-1')?.status).toBe('consumed');
+  });
+});
+
+function globalWaiver(extra: Record<string, any> = {}) { return { ...waiver(), scope: 'all_approved_drivers', ...extra }; }
+function globalRecord() { return record('platform_settings', GLOBAL_DRIVER_COMMISSION_WAIVER_DOCUMENT); }
+function putGlobal(extra: Record<string, any> = {}) { put('platform_settings', GLOBAL_DRIVER_COMMISSION_WAIVER_DOCUMENT, globalWaiver(extra)); }
+async function globalHttp(body: any = { enabled: true, reason }, requestHeaders: any = headers()) {
+  const response = await fetch(`${origin}/api/admin/settings/driver-commission-waiver`, { method: 'PATCH', headers: requestHeaders, body: JSON.stringify(body) });
+  const text = await response.text();
+  let data: any;
+  try { data = JSON.parse(text); } catch { data = { error: text }; } // Express rejects JSON primitives before route validation.
+  return { status: response.status, body: data, cache: response.headers.get('cache-control') };
+}
+async function settingsHttp(requestHeaders: any = headers()) {
+  const response = await fetch(`${origin}/api/admin/settings`, { headers: requestHeaders });
+  return { status: response.status, body: await response.json() as any, cache: response.headers.get('cache-control') };
+}
+async function mobileHttp(procedure: string, value: any, mutation = false, token: string | null = 'driver') {
+  const encoded = { json: value };
+  const response = await fetch(`${origin}/api/trpc/${procedure}${mutation ? '' : `?input=${encodeURIComponent(JSON.stringify(encoded))}`}`, {
+    method: mutation ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    ...(mutation ? { body: JSON.stringify(encoded) } : {}),
+  });
+  const body = await response.json() as any;
+  return { status: response.status, data: body.result?.data?.json, body };
+}
+function seedGlobalRecovery(extra: Record<string, any> = {}) {
+  seedRecoveryRide(extra); store.delete(`driver_commission_waivers/${uid}`); putGlobal();
+}
+
+describe('global 30-day waiver authenticated settings HTTP contract', () => {
+  it.each([
+    ['anonymous', {}], ['invalid token', headers('bad')], ['nonadmin', headers('nonadmin')],
+    ['missing proof', headers('valid', '')], ['invalid proof', headers('valid', 'invalid')],
+    ['wrong proof actor', headers('valid', createAdministratorAccessProof('other@example.com', 'test-code', instant + 60_000))],
+    ['expired proof', headers('valid', createAdministratorAccessProof(admin, 'test-code', instant - 1))],
+  ])('rejects %s on GET and PATCH without transaction or writes', async (_label, authorization) => {
+    const before = structuredClone(store);
+    expect([401, 403]).toContain((await globalHttp(undefined, authorization)).status);
+    expect([401, 403]).toContain((await settingsHttp(authorization)).status);
+    expect(store).toEqual(before); expect(attempts).toBe(0);
+  });
+  it.each([null, [], {}, { enabled: 'true', reason }, { enabled: 1, reason }, { enabled: true },
+    { enabled: true, reason: '  ab  ' }, { enabled: true, reason: 'x'.repeat(501) }, { enabled: true, reason: 3 },
+    { enabled: true, reason, expiresAt: expiry }, { enabled: true, reason, durationDays: 365 },
+    { enabled: true, reason, scope: 'all_approved_drivers' }, { enabled: false, approved: true }, { enabled: false, reason: 3 }])(
+    'rejects strict invalid global payload %j without writes', async (body) => {
+      const before = structuredClone(store); expect((await globalHttp(body)).status).toBe(400);
+      expect(attempts).toBe(0); expect(store).toEqual(before);
+  });
+  it('GET returns null initially; grant returns exact common server window and append-only audit', async () => {
+    const before = structuredClone(store); expect((await settingsHttp()).body.globalDriverCommissionWaiver).toBeNull();
+    const result = await globalHttp(); expect(result.status).toBe(200); expect(result.cache).toContain('no-store');
+    expect(result.body).toEqual({ success: true, changed: true, globalDriverCommissionWaiver: {
+      active: true, status: 'active', durationDays: 30, grantedAt: new Date(instant).toISOString(), expiresAt: expiry,
+      remainingMs: DRIVER_COMMISSION_WAIVER_DURATION_MS, reason, grantedBy: admin, revokedAt: null, revokedBy: null, scope: 'all_approved_drivers',
+    } });
+    expect((await settingsHttp()).body.globalDriverCommissionWaiver).toEqual(result.body.globalDriverCommissionWaiver);
+    expect(events()).toHaveLength(1); expect(events()[0]).toMatchObject({ action: 'all_driver_commission_waiver_granted',
+      actor_id: admin, actor_type: 'administrator', commission_waiver_scope: 'all_approved_drivers',
+      commission_waiver_duration_days: 30, commission_waiver_granted_at: new Date(instant).toISOString(), commission_waiver_expires_at: expiry, commission_waiver_reason: reason });
+    for (const [key, value] of before) expect(store.get(key)).toEqual(value);
+    expect([...store.keys()].filter((key) => !before.has(key))).toHaveLength(2);
+    expect(mocks.charge).not.toHaveBeenCalled(); expect(mocks.providerStatus).not.toHaveBeenCalled();
+  });
+  it('trims grant reasons and permits the 3 and 500 character boundaries', async () => {
+    expect((await globalHttp({ enabled: true, reason: ' abc ' })).body.globalDriverCommissionWaiver.reason).toBe('abc');
+    await globalHttp({ enabled: false, reason: '' });
+    expect((await globalHttp({ enabled: true, reason: 'x'.repeat(500) })).status).toBe(200);
+  });
+  it('does not extend an active global window on rerun', async () => {
+    await globalHttp(); const saved = structuredClone(globalRecord()); vi.setSystemTime(instant + 1000);
+    const result = await globalHttp(); expect(result.status).toBe(409); expect(result.body.code).toBe('COMMISSION_WAIVER_ALREADY_ACTIVE');
+    expect(globalRecord()).toEqual(saved); expect(events()).toHaveLength(1);
+  });
+  it('revoke is idempotent absent or revoked; preserves grant metadata', async () => {
+    expect((await globalHttp({ enabled: false })).body).toEqual({ success: true, changed: false, globalDriverCommissionWaiver: null });
+    expect(events()).toHaveLength(0); await globalHttp(); vi.setSystemTime(instant + 1000);
+    const result = await globalHttp({ enabled: false, reason: '' });
+    expect(result.body).toMatchObject({ success: true, changed: true, globalDriverCommissionWaiver: {
+      status: 'revoked', active: false, remainingMs: 0, grantedAt: new Date(instant).toISOString(), expiresAt: expiry,
+      revokedAt: new Date(instant + 1000).toISOString(), revokedBy: admin,
+    } });
+    const saved = structuredClone(globalRecord()); vi.setSystemTime(instant + 2000);
+    expect((await globalHttp({ enabled: false })).body.changed).toBe(false);
+    expect(globalRecord()).toEqual(saved); expect(events()).toHaveLength(2);
+    expect(events()[1].action).toBe('all_driver_commission_waiver_revoked');
+    expect((await settingsHttp()).body.globalDriverCommissionWaiver.status).toBe('revoked');
+  });
+  it('expires at exact elapsed boundary and regrant starts a fresh common window only after expiry', async () => {
+    await globalHttp(); vi.setSystemTime(instant + DRIVER_COMMISSION_WAIVER_DURATION_MS - 1);
+    expect((await settingsHttp()).body.globalDriverCommissionWaiver).toMatchObject({ active: true, remainingMs: 1 });
+    vi.setSystemTime(instant + DRIVER_COMMISSION_WAIVER_DURATION_MS);
+    expect((await settingsHttp()).body.globalDriverCommissionWaiver).toMatchObject({ active: false, status: 'expired', remainingMs: 0 });
+    expect((await globalHttp()).body.globalDriverCommissionWaiver.expiresAt).toBe(new Date(instant + 2 * DRIVER_COMMISSION_WAIVER_DURATION_MS).toISOString());
+  });
+  it.each(['grant', 'revoke'])('rolls back global document and audit together on %s commit failure', async (action) => {
+    if (action === 'revoke') await globalHttp(); const before = structuredClone(store); failCommit = true;
+    expect((await globalHttp({ enabled: action === 'grant', reason })).status).toBe(503); expect(store).toEqual(before);
+  });
+  it('concurrent grants produce one common window, one audit and one 409', async () => {
+    const results = await Promise.all([globalHttp(), globalHttp()]); expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(events()).toHaveLength(1); expect(globalRecord()?.expiresAt).toBe(expiry);
+  });
+  it('concurrent revokes append one audit only', async () => {
+    await globalHttp(); const results = await Promise.all([globalHttp({ enabled: false }), globalHttp({ enabled: false })]);
+    expect(results.map((r) => r.body.changed).sort()).toEqual([false, true]); expect(events()).toHaveLength(2);
+  });
+  it('concurrent active regrant and revoke never extend the existing window', async () => {
+    await globalHttp(); const results = await Promise.all([globalHttp(), globalHttp({ enabled: false })]);
+    expect(results.map((r) => r.status)).toEqual([409, 200]); expect(globalRecord()).toMatchObject({ status: 'revoked', expiresAt: expiry });
+  });
+});
+
+describe('global grant pending ledger guard and charge serialization', () => {
+  it.each(['processing', 'pending', 'initiated', ' Pending '])('blocks recent normalized %s for any Driver, not just current eligible accounts', async (status) => {
+    const row = { driver_id: 'other-pending-driver', status, amount: 5, submitted_at: new Date(instant - 1000).toISOString() };
+    put('daily_commissions', 'recent', row); const before = structuredClone(store);
+    const result = await globalHttp(); expect(result.status).toBe(409); expect(result.body.code).toBe('COMMISSION_PAYMENT_IN_PROGRESS');
+    expect(store).toEqual(before); expect(mocks.charge).not.toHaveBeenCalled(); expect(mocks.providerStatus).not.toHaveBeenCalled();
+  });
+  it.each([{}, { submitted_at: 'invalid' }, { submitted_at: '2026-09-26' },
+    { submitted_at: new Date(instant + 1).toISOString() }, { updated_date: '2026-09-26T13:18:15.033Z' }])(
+    'fails closed for uncertain/future processing %j', async (fields) => {
+      put('daily_commissions', 'uncertain', { driver_id: 'other', status: 'processing', ...fields }); const before = structuredClone(store);
+      expect((await globalHttp()).status).toBe(409); expect(store).toEqual(before);
+    });
+  it.each(['processing', 'pending', 'initiated'])('ignores September stale %s without ledger/provider mutation', async (status) => {
+    const row = { driver_id: uid, status, amount: 0.1, submitted_at: '2026-09-26T13:18:15.033Z',
+      created_date: '2026-09-26T13:18:15.033Z', updated_date: '2026-09-26T13:19:12.287Z', hubtel_reference: 'historical' };
+    put('daily_commissions', 'september', row); expect((await globalHttp()).status).toBe(200);
+    expect((await mobileHttp('commission.charge', input, true)).data).toMatchObject({ amount: 0, isPaid: true, waived: true, commissionRecord: null });
+    await globalHttp({ enabled: false }); expect(record('daily_commissions', 'september')).toEqual(row);
+    expect([...store.keys()].filter((key) => key.startsWith('daily_commissions/'))).toEqual(['daily_commissions/september']);
+    expect(mocks.charge).not.toHaveBeenCalled(); expect(mocks.providerStatus).not.toHaveBeenCalled();
+  });
+  it.each([-1, 0, 1])('respects exact 48h stale boundary at %i ms', async (offset) => {
+    const row = { driver_id: 'other', status: 'pending', submitted_at: new Date(instant - 48 * 3600000 - offset).toISOString() };
+    put('daily_commissions', 'boundary', row); expect((await globalHttp()).status).toBe(offset < 0 ? 409 : 200);
+    expect(record('daily_commissions', 'boundary')).toEqual(row);
+  });
+  it('uses old creation fallback and ignores paid/failed rows without altering records', async () => {
+    put('daily_commissions', 'fallback', { driver_id: uid, status: 'pending', created_date: '2026-09-26T13:18:15.033Z' });
+    put('daily_commissions', 'paid', { driver_id: uid, status: 'paid', amount: 5, confirmed_paid_at: new Date(instant).toISOString() });
+    put('daily_commissions', 'failed', { driver_id: 'other', status: 'failed' });
+    const rows = [...store.entries()].filter(([key]) => key.startsWith('daily_commissions/'));
+    expect((await globalHttp()).status).toBe(200); for (const [key, value] of rows) expect(store.get(key)).toEqual(value);
+  });
+  it('queries the entire ledger: a recent row beyond 600 old records still blocks', async () => {
+    for (let index = 0; index < 601; index++) put('daily_commissions', `old-${String(index).padStart(4, '0')}`, {
+      driver_id: `old-driver-${index}`, status: 'pending', submitted_at: '2026-09-26T13:18:15.033Z',
+    });
+    put('daily_commissions', 'zzz-recent', { driver_id: 'other', status: 'initiated', submitted_at: new Date(instant).toISOString() });
+    expect((await globalHttp()).status).toBe(409); expect(globalRecord()).toBeUndefined(); expect(events()).toHaveLength(0);
+    store.delete('daily_commissions/zzz-recent'); expect((await globalHttp()).status).toBe(200);
+  });
+  it('charge reservation winning global-grant commit forces query retry and 409 with unchanged ledger', async () => {
+    const row = { driver_id: 'another-driver', status: 'processing', amount: 5, submitted_at: new Date(instant).toISOString() };
+    beforeCommit = () => put('daily_commissions', 'race-charge', row);
+    expect((await globalHttp()).body.code).toBe('COMMISSION_PAYMENT_IN_PROGRESS'); expect(attempts).toBe(2);
+    expect(record('daily_commissions', 'race-charge')).toEqual(row); expect(globalRecord()).toBeUndefined(); expect(events()).toHaveLength(0);
+  });
+  it('stale-to-live mutation while granting retries and blocks', async () => {
+    put('daily_commissions', 'race', { driver_id: uid, status: 'processing', submitted_at: '2026-09-26T13:18:15.033Z' });
+    beforeCommit = () => put('daily_commissions', 'race', { driver_id: uid, status: 'processing', submitted_at: new Date(instant).toISOString() });
+    expect((await globalHttp()).status).toBe(409); expect(attempts).toBe(2); expect(events()).toHaveLength(0);
+  });
+  it('global grant winning charge reservation forces retry to amount0 without ledger/lock/provider', async () => {
+    beforeCommit = () => putGlobal();
+    expect((await mobileHttp('commission.charge', input, true)).data).toMatchObject({ waived: true, amount: 0, allDriversCommissionWaiverGranted: true });
+    expect(attempts).toBe(2); expect(record('driver_platform_fee_locks')).toBeUndefined();
+    expect([...store.keys()].filter((key) => key.startsWith('daily_commissions/'))).toHaveLength(0); expect(mocks.charge).not.toHaveBeenCalled();
+  });
+  it('actual concurrent global grant and reservation have only a serialized safe outcome', async () => {
+    const results = await Promise.allSettled([changeGlobalDriverCommissionWaiver(admin, { enabled: true, reason }),
+      adminFirestore.createDriverPlatformFeeCharge(uid, { amount: 5, hubtel_reference: 'race' })]);
+    const grant = results[0]; const charge = results[1]; expect(charge.status).toBe('fulfilled');
+    if (grant.status === 'fulfilled') {
+      expect((charge as any).value.decision).toBe('waived'); expect(events()).toHaveLength(1);
+      expect([...store.keys()].filter((key) => key.startsWith('daily_commissions/'))).toHaveLength(0);
+    } else {
+      expect(grant.reason.code).toBe('COMMISSION_PAYMENT_IN_PROGRESS'); expect((charge as any).value.decision).toBe('charge_required');
+      expect(globalRecord()).toBeUndefined(); expect(events()).toHaveLength(0);
+    }
+  });
+  it('reservation rechecks revoked global doc and eligibility on retry before returning waived', async () => {
+    putGlobal(); beforeCommit = () => putGlobal({ status: 'revoked', revokedAt: new Date(instant).toISOString() });
+    expect(await adminFirestore.createDriverPlatformFeeCharge(uid, { amount: 5 })).toMatchObject({ decision: 'charge_required' }); expect(attempts).toBe(2);
+  });
+  it('reservation cannot retain global entitlement when manual approval changes', async () => {
+    putGlobal(); beforeCommit = () => put('driver_profiles', uid, approved({ approval_status: 'pending' }));
+    expect(await adminFirestore.createDriverPlatformFeeCharge(uid, { amount: 5 })).not.toMatchObject({ decision: 'waived' }); expect(attempts).toBe(2);
+  });
+});
+
+describe('global-only installed mobile fee compatibility and eligibility', () => {
+  it('actual existing mobile HTTP aliases/finance/charge expose waiver metadata, no fake payment or provider call', async () => {
+    await globalHttp(); const before = structuredClone(store);
+    for (const procedure of ['commission.getStatus', 'commission.checkPaidToday']) {
+      const response = await mobileHttp(procedure, { driverId: uid }); expect(response.status).toBe(200);
+      expect(response.data).toMatchObject({ isPaid: true, status: 'paid', waived: true, allDriversCommissionWaiverGranted: true,
+        globalDriverCommissionWaiver: { scope: 'all_approved_drivers', expiresAt: expiry }, confirmedPaidAt: null, accessExpiresAt: expiry });
+    }
+    expect(await feeAlias.createCaller(context).checkPaidToday({ driverId: uid })).toMatchObject({ isPaid: true, waived: true, allDriversCommissionWaiverGranted: true });
+    const overview = await mobileHttp('driverFinance.getOverview', { driverId: uid });
+    expect(overview.data.dailyFee).toMatchObject({ waived: true, allDriversCommissionWaiverGranted: true, accessExpiresAt: expiry });
+    expect(overview.data.totals).toMatchObject({ dailyPlatformFee: 0, dailyFeeDays: 0 });
+    const response = await mobileHttp('commission.charge', input, true);
+    expect(response.data).toMatchObject({ success: true, isPaid: true, amount: 0, transactionId: null, clientReference: null, commissionRecord: null });
+    expect(await hasCurrentPlatformFee(uid)).toBe(true); expect(store).toEqual(before);
+    expect(record('driver_commission_waivers')).toBeUndefined(); expect(mocks.charge).not.toHaveBeenCalled(); expect(mocks.providerStatus).not.toHaveBeenCalled();
+  });
+  it('uncached global reads override unpaid caches immediately and never retain revoked holiday', async () => {
+    // The legacy real-paid cache intentionally lives 60s. Do not inherit a
+    // prior test's confirmed payment when this harness resets its ledger.
+    vi.setSystemTime(instant + 60_001);
+    expect((await mobileHttp('commission.checkPaidToday', { driverId: uid })).data.isPaid).toBe(false);
+    await globalHttp(); expect((await mobileHttp('commission.checkPaidToday', { driverId: uid })).data.isPaid).toBe(true);
+    expect(await hasCurrentPlatformFee(uid)).toBe(true); await globalHttp({ enabled: false });
+    expect((await mobileHttp('commission.checkPaidToday', { driverId: uid })).data.isPaid).toBe(false); expect(await hasCurrentPlatformFee(uid)).toBe(false);
+  });
+  it('strict expiry clears all mobile fee statuses and enables original real charge path', async () => {
+    await globalHttp(); vi.setSystemTime(instant + DRIVER_COMMISSION_WAIVER_DURATION_MS);
+    expect(await hasCurrentPlatformFee(uid)).toBe(false);
+    for (const procedure of ['commission.getStatus', 'commission.checkPaidToday']) expect((await mobileHttp(procedure, { driverId: uid })).data.isPaid).toBe(false);
+    expect((await feeAlias.createCaller(context).checkPaidToday({ driverId: uid })).isPaid).toBe(false);
+    const response = await mobileHttp('commission.charge', input, true); expect(response.data.status).toBe('pending');
+    expect(response.data).not.toHaveProperty('waived'); expect(mocks.charge).toHaveBeenCalledOnce(); expect(globalRecord()?.expiresAt).toBe(expiry);
+  });
+  it('includes a subsequently manually approved Driver only for the remaining common window; never autoapproves', async () => {
+    put('driver_profiles', uid, approved({ approval_status: 'pending' })); const pending = structuredClone(record('driver_profiles'));
+    await globalHttp(); expect(record('driver_profiles')).toEqual(pending); expect(await readEligibleDriverCommissionWaiver(uid)).toBeNull();
+    vi.setSystemTime(instant + 10 * 24 * 3600000); put('driver_profiles', uid, approved());
+    expect(await readEligibleDriverCommissionWaiver(uid)).toMatchObject({ active: true, expiresAt: expiry, remainingMs: 20 * 24 * 3600000, scope: 'all_approved_drivers' });
+    const laterId = 'new-manually-approved-driver'; put('driver_profiles', laterId, approved({ user_id: laterId }));
+    expect(await hasCurrentPlatformFee(laterId)).toBe(true); expect(await readEligibleDriverCommissionWaiver(laterId)).toMatchObject({ expiresAt: expiry });
+    expect(events()).toHaveLength(1); expect(record('driver_commission_waivers', laterId)).toBeUndefined();
+  });
+  it.each([{ approval_status: 'pending' }, { approval_status: 'rejected' }, { account_status: 'inactive' },
+    { account_status: 'suspended' }, { status: 'blocked' }, { is_blocked: true }, { blocked: true }, { disabled: true }, { role: 'rider' }])(
+    'global grant never authorizes ineligible Driver %j', async (state) => {
+      await globalHttp(); put('driver_profiles', uid, approved(state)); expect(await readEligibleDriverCommissionWaiver(uid)).toBeNull();
+      expect(await hasCurrentPlatformFee(uid)).toBe(false); expect((await mobileHttp('commission.getStatus', { driverId: uid })).data.isPaid).toBe(false);
+      await expect(driverOperations.createCaller(context).setAvailability({ driverId: uid, status: 'online' })).rejects.toThrow(/approved/);
+    });
+  it('later personal expiry wins, revoking global never erases personal waiver', async () => {
+    await globalHttp(); vi.setSystemTime(instant + 1000); await http(); const saved = structuredClone(record('driver_commission_waivers'));
+    expect(await readEligibleDriverCommissionWaiver(uid)).toMatchObject({ expiresAt: new Date(instant + 1000 + DRIVER_COMMISSION_WAIVER_DURATION_MS).toISOString() });
+    expect((await readEligibleDriverCommissionWaiver(uid))?.scope).toBeUndefined(); await globalHttp({ enabled: false });
+    expect(await hasCurrentPlatformFee(uid)).toBe(true); expect(record('driver_commission_waivers')).toEqual(saved);
+  });
+  it('later global expiry wins and personal revoke leaves the global holiday active', async () => {
+    await http(); const saved = structuredClone(record('driver_commission_waivers')); vi.setSystemTime(instant + 1000); await globalHttp();
+    expect(await readEligibleDriverCommissionWaiver(uid)).toMatchObject({ scope: 'all_approved_drivers', expiresAt: new Date(instant + 1000 + DRIVER_COMMISSION_WAIVER_DURATION_MS).toISOString() });
+    expect(record('driver_commission_waivers')).toEqual(saved); await http({ enabled: false }); expect(await hasCurrentPlatformFee(uid)).toBe(true);
+  });
+  it('preserves paid ledger and finance totals, with real24h fallback on global revoke', async () => {
+    const paid = { driver_id: uid, status: 'paid', amount: 5, date: '2026-12-01', hubtel_reference: 'paid-real',
+      confirmed_paid_at: new Date(instant).toISOString(), access_expires_at: new Date(instant + 24 * 3600000).toISOString() };
+    put('daily_commissions', 'paid-real', paid); await globalHttp();
+    expect((await mobileHttp('driverFinance.getOverview', { driverId: uid })).data.totals).toMatchObject({ dailyPlatformFee: 5, dailyFeeDays: 1 });
+    await globalHttp({ enabled: false }); expect(await hasCurrentPlatformFee(uid)).toBe(true);
+    vi.setSystemTime(instant + 24 * 3600000); expect(await hasCurrentPlatformFee(uid)).toBe(false); expect(record('daily_commissions', 'paid-real')).toEqual(paid);
+  });
+  it('preserves ordinary provider-backed polling during the global holiday', async () => {
+    await globalHttp(); const paid = { driver_id: uid, status: 'paid', amount: 5, hubtel_reference: 'global-real-paid',
+      confirmed_paid_at: new Date(instant).toISOString(), access_expires_at: new Date(instant + 24 * 3600000).toISOString() };
+    put('daily_commissions', 'real', paid); await caller().transactionStatus.check({ clientReference: 'global-real-paid' });
+    expect(mocks.providerStatus).toHaveBeenCalledWith('global-real-paid'); expect(record('daily_commissions', 'real')).toEqual(paid);
+  });
+  it.each(['profile', 'platform'])('retains unchanged same-day %s pass after global revoke', async (kind) => {
+    await globalHttp(); await globalHttp({ enabled: false });
+    if (kind === 'profile') put('driver_profiles', uid, approved({ driver_fee_bypass: { active: true, date: '2026-12-01' } }));
+    else put('platform_settings', 'driver_fee_bypass_all_drivers', { active: true, scope: 'all_approved_drivers', date: '2026-12-01' });
+    expect(await hasCurrentPlatformFee(uid)).toBe(true);
+    await expect(mocks.db.runTransaction((transaction: any) => assertDriverCommissionWaiverFeeGateInTransaction(transaction, uid, record('driver_profiles')!))).resolves.toBeUndefined();
+  });
+  it.each([['anonymous', null, uid, 401], ['bad token', 'bad', uid, 401], ['foreign identity', 'driver', 'other', 403]] as const)(
+    'global-only mobile %s remains unauthorized for status and charge', async (_label, token, target, status) => {
+      putGlobal(); const before = structuredClone(store);
+      expect((await mobileHttp('commission.getStatus', { driverId: target }, false, token)).status).toBe(status);
+      expect((await mobileHttp('commission.charge', { ...input, driverId: target }, true, token)).status).toBe(status);
+      expect(store).toEqual(before); expect(mocks.charge).not.toHaveBeenCalled();
+    });
+});
+
+describe('global-only online, Accept and offer-lease transaction boundaries', () => {
+  it('global-only existing mobile HTTP goes online, lists targeted offer and Accepts without payment', async () => {
+    await globalHttp(); seedOffer();
+    expect((await mobileHttp('driverOperations.setAvailability', { driverId: uid, status: 'online' }, true)).status).toBe(200);
+    expect((await pollRecovery()).offers).toHaveLength(1);
+    const result = await mobileHttp('driverTrips.respondToOffer', { driverId: uid, rideId: 'ride-1', decision: 'accept' }, true);
+    expect(result.status).toBe(200); expect(result.data.ride.driver_id).toBe(uid); expect(record('driver_commission_waivers')).toBeUndefined();
+    expect(mocks.charge).not.toHaveBeenCalled(); expect([...store.keys()].filter((key) => key.startsWith('daily_commissions/'))).toHaveLength(0);
+  });
+  it.each(['online', 'accept', 'lease'])('global revoke at transaction entry prevents %s without personal doc', async (action) => {
+    putGlobal(); seedOffer(); beforeTransaction = () => putGlobal({ status: 'revoked', revokedAt: new Date(instant).toISOString() });
+    if (action === 'online') await expect(driverOperations.createCaller(context).setAvailability({ driverId: uid, status: 'online' })).rejects.toThrow('no longer active');
+    else if (action === 'accept') await expect(driverTrips.createCaller(context).respondToOffer({ driverId: uid, rideId: 'ride-1', decision: 'accept' })).rejects.toThrow('no longer active');
+    else {
+      put('rides', 'ride-1', { ...record('rides', 'ride-1'), offered_driver_id: null, driver_offer_attempt: 0, driver_offer_expires_at: null });
+      expect((await dispatchNextDriverRideOffer('ride-1')).dispatched).toBe(false);
+    }
+    expect(record('rides', 'ride-1')?.driver_id).toBeUndefined();
+  });
+  it.each(['online', 'accept', 'lease'])('global revoke on %s commit forces retry and refuses stale entitlement', async (action) => {
+    putGlobal(); seedOffer(); beforeCommit = () => putGlobal({ status: 'revoked', revokedAt: new Date(instant).toISOString() });
+    if (action === 'online') await expect(driverOperations.createCaller(context).setAvailability({ driverId: uid, status: 'online' })).rejects.toThrow('no longer active');
+    else if (action === 'accept') await expect(driverTrips.createCaller(context).respondToOffer({ driverId: uid, rideId: 'ride-1', decision: 'accept' })).rejects.toThrow('no longer active');
+    else {
+      put('rides', 'ride-1', { ...record('rides', 'ride-1'), offered_driver_id: null, driver_offer_attempt: 0, driver_offer_expires_at: null });
+      expect((await dispatchNextDriverRideOffer('ride-1')).dispatched).toBe(false);
+    }
+    expect(attempts).toBe(2); expect(record('rides', 'ride-1')?.driver_id).toBeUndefined();
+  });
+  it.each(['online', 'accept', 'lease'])('exact global expiry at transaction entry blocks %s', async (action) => {
+    putGlobal(); vi.setSystemTime(instant + DRIVER_COMMISSION_WAIVER_DURATION_MS - 1); put('driver_profiles', uid, approved()); seedOffer();
+    beforeTransaction = () => vi.setSystemTime(instant + DRIVER_COMMISSION_WAIVER_DURATION_MS);
+    if (action === 'online') await expect(driverOperations.createCaller(context).setAvailability({ driverId: uid, status: 'online' })).rejects.toThrow('no longer active');
+    else if (action === 'accept') await expect(driverTrips.createCaller(context).respondToOffer({ driverId: uid, rideId: 'ride-1', decision: 'accept' })).rejects.toThrow('no longer active');
+    else {
+      put('rides', 'ride-1', { ...record('rides', 'ride-1'), offered_driver_id: null, driver_offer_attempt: 0, driver_offer_expires_at: null });
+      expect((await dispatchNextDriverRideOffer('ride-1')).dispatched).toBe(false);
+    }
+  });
+  it('absent personal/global docs are both read before writes without gating unrelated ordinary accounts anew', async () => {
+    const get = vi.fn(async () => ({ exists: false, data: () => undefined }));
+    await expect(assertDriverCommissionWaiverFeeGateInTransaction({ get } as any, uid, null)).resolves.toBeUndefined();
+    expect(get.mock.calls).toHaveLength(2);
+    const reads = get.mock.calls as any[];
+    expect(reads.map(([ref]) => `${ref.collection}/${ref.id}`).sort()).toEqual([
+      `driver_commission_waivers/${uid}`, `platform_settings/${GLOBAL_DRIVER_COMMISSION_WAIVER_DOCUMENT}`,
+    ]);
+  });
+  it('both global and personal docs read before writes even with only global present', async () => {
+    putGlobal(); const reads: string[] = []; let wrote = false;
+    const transaction: any = { get: async (ref: Ref) => { expect(wrote).toBe(false); reads.push(path(ref)); return snapshot(ref); } };
+    const result = await readDriverCommissionWaiversInTransaction(transaction, uid); wrote = true;
+    expect(result.personal).toBeNull(); expect(result.global?.active).toBe(true);
+    expect(reads.sort()).toEqual([`driver_commission_waivers/${uid}`, `platform_settings/${GLOBAL_DRIVER_COMMISSION_WAIVER_DOCUMENT}`]);
+  });
+  it('expired global-only transaction falls back to current real payment beyond100 historical rows', async () => {
+    putGlobal(); const now = instant + DRIVER_COMMISSION_WAIVER_DURATION_MS; vi.setSystemTime(now);
+    for (let index = 0; index < 101; index++) put('daily_commissions', `old-${index}`, {
+      driver_id: uid, status: 'paid', amount: 5, confirmed_paid_at: new Date(now - 24 * 3600000 - 1000).toISOString(),
+    });
+    put('daily_commissions', 'zzz-current', { driver_id: uid, status: 'paid', amount: 5, confirmed_paid_at: new Date(now - 1000).toISOString() });
+    await expect(mocks.db.runTransaction((transaction: any) => assertDriverCommissionWaiverFeeGateInTransaction(transaction, uid, approved()))).resolves.toBeUndefined();
+  });
+});
+
+describe('global-only API recovery and background dispatch compatibility', () => {
+  it('existing authenticated mobile polling recovers untargeted no-candidate backoff and Accepts global-only', async () => {
+    seedGlobalRecovery({ driver_offer_status: 'waiting_for_eligible_driver', driver_offer_retry_at: new Date(instant + 60_000).toISOString() });
+    const saved = structuredClone(globalRecord()); expect((await pollRecovery()).offers).toHaveLength(1);
+    expect(record('rides', 'ride-1')).toMatchObject({ offered_driver_id: uid, driver_offer_attempt: 1, driver_offer_retry_at: null });
+    expect(globalRecord()).toEqual(saved); expect(record('driver_commission_waivers')).toBeUndefined();
+    const accepted = await mobileHttp('driverTrips.respondToOffer', { driverId: uid, rideId: 'ride-1', decision: 'accept' }, true);
+    expect(accepted.data.ride.driver_id).toBe(uid); expect(mocks.charge).not.toHaveBeenCalled(); expect(mocks.providerStatus).not.toHaveBeenCalled();
+  });
+  it.each(['beforeTransaction', 'retry'])('global recovery revoke at %s never falls back to normal bypass to initiate a new lease', async (boundary) => {
+    seedGlobalRecovery(); vi.stubEnv('DRIVER_PLATFORM_FEE_GATE_ENABLED', 'false'); const before = structuredClone(record('rides', 'ride-1'));
+    const revoke = () => putGlobal({ status: 'revoked', revokedAt: new Date(instant).toISOString() });
+    if (boundary === 'retry') beforeCommit = revoke; else beforeTransaction = revoke;
+    expect((await pollRecovery()).offers).toEqual([]); expect(record('rides', 'ride-1')).toEqual(before); expect(attempts).toBe(boundary === 'retry' ? 2 : 1);
+  });
+  it('exact global expiry at recovery lease transaction blocks write', async () => {
+    vi.setSystemTime(instant + DRIVER_COMMISSION_WAIVER_DURATION_MS - 1); put('driver_profiles', uid, approved()); seedGlobalRecovery();
+    const before = structuredClone(record('rides', 'ride-1')); beforeTransaction = () => vi.setSystemTime(instant + DRIVER_COMMISSION_WAIVER_DURATION_MS);
+    expect((await pollRecovery()).offers).toEqual([]); expect(record('rides', 'ride-1')).toEqual(before);
+  });
+  it('new Rider request leases and pushes global-only Driver before any mobile poll', async () => {
+    seedBooking(); store.delete(`driver_commission_waivers/${uid}`); putGlobal(); const push = captureOfferPush();
+    const result = await requestBooking(); expect(result.status).toBe(201); expect(record('rides', result.body.ride.id)?.offered_driver_id).toBe(uid);
+    expect(push).toHaveBeenCalledOnce(); expect(record('driver_commission_waivers')).toBeUndefined(); expect(mocks.charge).not.toHaveBeenCalled();
+  });
+  it('normal shared background dispatcher discovers global-only eligibility without API poll', async () => {
+    seedGlobalRecovery(); expect((await dispatchNextDriverRideOffer('ride-1')).dispatched).toBe(true);
+    expect(record('rides', 'ride-1')?.offered_driver_id).toBe(uid); expect(record('driver_commission_waivers')).toBeUndefined();
+  });
+  it('another valid lease cannot be overwritten by global recovery', async () => {
+    seedGlobalRecovery({ offered_driver_id: 'other', driver_offer_attempt: 1, driver_offer_expires_at: new Date(instant + 60_000).toISOString() });
+    const before = structuredClone(store); expect((await pollRecovery()).offers).toEqual([]); expect(store).toEqual(before); expect(attempts).toBe(0);
+  });
+});
+
+describe('global waiver server ownership and malformed-record hardening', () => {
+  it.each([{ scope: 'all_drivers' }, { scope: undefined }, { durationDays: 365 }, { expiresAt: new Date(instant + DRIVER_COMMISSION_WAIVER_DURATION_MS + 1).toISOString() }])(
+    'malformed global authority %j is ignored', async (extra) => {
+      putGlobal(extra); expect(await readGlobalDriverCommissionWaiver()).toBeNull(); expect(await readEligibleDriverCommissionWaiver(uid)).toBeNull();
+    });
+  it('never trusts global profile fields; future starts remain ineligible', async () => {
+    put('driver_profiles', uid, approved({ globalDriverCommissionWaiver: globalWaiver(), driver_commission_waiver_all_drivers: globalWaiver() }));
+    expect(await readEligibleDriverCommissionWaiver(uid)).toBeNull();
+    expect(visibleGlobalDriverCommissionWaiver(globalWaiver(), instant - 1)?.active).toBe(false);
+  });
+  it('platform_settings remains denied by existing default server-only rules', () => {
+    const rules = readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8');
+    expect(rules).not.toMatch(/match\s+\/platform_settings\//);
+    expect(rules).toContain('match /{document=**} { allow read, write: if false; }');
   });
 });

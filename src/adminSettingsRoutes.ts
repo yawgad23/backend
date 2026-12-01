@@ -1,6 +1,7 @@
 import type { Express, Request, Response } from 'express';
 import { adminFirestore } from './firebaseAdmin';
 import { requireAdministrator } from './adminAuthorization';
+import { changeGlobalDriverCommissionWaiver, DriverCommissionWaiverError, readGlobalDriverCommissionWaiver } from './driverCommissionWaiver';
 import {
   getDailyPlatformFee,
   normalizeDriverServiceType,
@@ -78,10 +79,27 @@ export function registerAdminSettingsRoutes(app: Express) {
         platformFees: fees,
         fareRates,
         globalDriverFeeBypass: globalFeeBypass,
+        globalDriverCommissionWaiver: await readGlobalDriverCommissionWaiver(),
       });
     } catch (error) {
       console.error('[Admin settings] Failed to load settings:', error);
       response.status(503).json({ error: 'Settings are temporarily unavailable. Please refresh.' });
+    }
+  });
+
+  /** One server-owned common 30-day holiday; never changes Driver approval or payments. */
+  app.patch('/api/admin/settings/driver-commission-waiver', async (request: Request, response: Response) => {
+    const adminEmail = await requireAdministrator(request, response);
+    if (!adminEmail) return;
+    try {
+      response.json(await changeGlobalDriverCommissionWaiver(adminEmail, request.body));
+    } catch (error) {
+      if (error instanceof DriverCommissionWaiverError) {
+        response.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      console.error('[Admin settings] Failed to update all-Driver commission waiver:', error);
+      response.status(503).json({ error: 'The all-Driver commission waiver could not be updated. Please try again.' });
     }
   });
 
