@@ -74,8 +74,18 @@ const firestoreStore: SupportReplyStore = {
       }
       if (state === 'accepted' && ticket.exists) {
         // Keep the existing app-facing field, but never pretend old saved text was emailed.
-        const patch: Record<string, unknown> = { admin_reply: reply.message, admin_reply_id: reply.id, admin_reply_at: updated.updated_date };
-        if (ticket.data()?.status === 'Open') patch.status = 'In Progress';
+        const ticketData = ticket.data()!;
+        const patch: Record<string, unknown> = {
+          admin_reply: reply.message, admin_reply_id: reply.id,
+          admin_reply_at: updated.updated_date, updated_date: updated.updated_date,
+        };
+        // Resolve in the same commit as confirmed acceptance, never on a queued,
+        // failed or uncertain send. Leave already closed tickets closed.
+        if (ticketData.status !== 'Closed') {
+          patch.status = 'Resolved';
+          patch.resolved_at = ticketData.status === 'Resolved' && ticketData.resolved_at
+            ? ticketData.resolved_at : updated.updated_date;
+        }
         transaction.update(ticketRef, patch);
       }
     });

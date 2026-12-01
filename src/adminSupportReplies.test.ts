@@ -22,11 +22,16 @@ const body = { requestId, message: 'We are checking your trip.' };
 const replyId = supportReplyIdentifier(ticketId, actor, requestId);
 const ticketPath = (id = ticketId) => `support_tickets/${id}`;
 const replyPath = (id = replyId, ticket = ticketId) => `${ticketPath(ticket)}/replies/${id}`;
+const oldUpdatedAt = '2026-10-01T10:00:00.000Z';
+const oldResolvedAt = '2026-10-02T11:00:00.000Z';
+const reservedAt = '2026-12-01T20:00:00.000Z';
+const acceptedAt = '2026-12-01T20:01:00.000Z';
 
 type Data = Record<string, any>;
 type Item = { data: Data; version: number };
 type Ref = { path: string; id: string; collection(name: string): any; get(): Promise<any> };
 let documents: Map<string, Item>;
+let transactionCommits: Array<Array<{ path: string; patch: Data }>>;
 let attempts: number;
 let failTerminalCommit: boolean;
 let app: Express;
@@ -35,6 +40,16 @@ function put(path: string, data: Data) {
   documents.set(path, { data: structuredClone(data), version: (documents.get(path)?.version || 0) + 1 });
 }
 function data(path: string) { return structuredClone(documents.get(path)?.data); }
+function seedTicket(status: string | undefined, extra: Data = {}) {
+  const ticket: Data = { ...data(ticketPath()), status, updated_date: oldUpdatedAt,
+    admin_reply_id: 'legacy-reply-id', admin_reply_at: '2026-10-01T09:00:00.000Z',
+    created_date: '2026-09-01T00:00:00.000Z', source: 'rider-app',
+    provenance: { channel: 'support-form', original_ticket_id: 'original-1' },
+    metadata: { trip_id: 'trip-1', labels: ['billing', 'rider'] }, assigned_to: 'support-team', ...extra };
+  if (status === undefined) delete ticket.status;
+  put(ticketPath(), ticket);
+  return ticket;
+}
 function snapshot(ref: Ref, view = documents): any {
   const item = view.get(ref.path);
   return { id: ref.id, ref, exists: Boolean(item), data: () => structuredClone(item?.data) };
@@ -83,6 +98,7 @@ async function runTransaction(callback: (transaction: any) => Promise<any>) {
       next.set(ref.path, { data: { ...prior?.data, ...structuredClone(patch) }, version: (prior?.version || 0) + 1 });
     }
     documents = next;
+    transactionCommits.push(writes.map(({ ref, patch }) => ({ path: ref.path, patch: structuredClone(patch) })));
     return result;
   }
   throw new Error('fake transaction retry limit exceeded');
@@ -130,7 +146,7 @@ beforeEach(() => {
   vi.stubEnv('ADMIN_DASHBOARD_PIN', pin);
   vi.stubEnv('SUPPORT_EMAIL_USER', 'hello@ridehy3n.com'); vi.stubEnv('SUPPORT_EMAIL_PASS', 'offline-test-password');
   vi.stubEnv('SUPPORT_EMAIL_HOST', 'smtp.offline.example');
-  documents = new Map(); attempts = 0; failTerminalCommit = false;
+  documents = new Map(); transactionCommits = []; attempts = 0; failTerminalCommit = false;
   put(ticketPath(), { from_email: ' rider@example.com ', subject: 'Trip question', status: 'Open', admin_reply: 'Legacy saved draft' });
   mocks.db = { collection, runTransaction };
   mocks.verify.mockResolvedValue({ email: actor });
@@ -139,7 +155,7 @@ beforeEach(() => {
   mocks.sendMail.mockResolvedValue({ accepted: ['rider@example.com'], messageId: 'smtp-provider-id' });
   app = express(); registerAdminSupportReplyRoutes(app);
 });
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
 
 describe('registered GET and POST authorization', () => {
   it.each(['get', 'post'] as const)('honors injected authorize denial before any %s history/write/configuration/SMTP work', async method => {
@@ -239,8 +255,9 @@ describe('strict server-authoritative input and history', () => {
     expect(mocks.sendMail).toHaveBeenCalledWith(expect.objectContaining({ to: 'rider@example.com',
       from: 'HY3N <hello@ridehy3n.com>', replyTo: 'hello@ridehy3n.com', subject: 'Re: Trip question',
       messageId: `<support-${replyId}@ridehy3n.com>` }));
-    expect(data(ticketPath())).toMatchObject({ status: 'In Progress', admin_reply: 'Thank you.\nWe will help.',
-      admin_reply_id: replyId, support_reply_in_flight: null });
+    expect(data(ticketPath())).toMatchObject({ status: 'Resolved', admin_reply: 'Thank you.\nWe will help.',
+      admin_reply_id: replyId, admin_reply_at: result.body.reply.updated_date,
+      updated_date: result.body.reply.updated_date, resolved_at: result.body.reply.updated_date, support_reply_in_flight: null });
   });
 
   it.each(['', 'not-an-email', 'victim@example.com\r\nBcc: evil@example.com', 'a'.repeat(255) + '@example.com'])
@@ -306,6 +323,64 @@ describe('strict server-authoritative input and history', () => {
   });
 });
 
+describe('accepted replies atomically resolve tickets without changing unrelated metadata', () => {
+  it.each([
+    { status: 'Open', extra: {}, resolved: 'new' },
+    { status: 'Open', extra: { resolved_at: oldResolvedAt }, resolved: 'new' },
+    { status: 'In Progress', extra: {}, resolved: 'new' },
+    { status: 'In Progress', extra: { resolved_at: oldResolvedAt }, resolved: 'new' },
+    { status: 'Pending', extra: {}, resolved: 'new' },
+    { status: '', extra: {}, resolved: 'new' },
+    { status: undefined, extra: {}, resolved: 'new' },
+    { status: 'Resolved', extra: {}, resolved: 'new' },
+    { status: 'Resolved', extra: { resolved_at: '' }, resolved: 'new' },
+    { status: 'Resolved', extra: { resolved_at: null }, resolved: 'new' },
+    { status: 'Resolved', extra: { resolved_at: oldResolvedAt }, resolved: 'preserve' },
+    { status: 'Closed', extra: {}, resolved: 'preserve' },
+    { status: 'Closed', extra: { resolved_at: '' }, resolved: 'preserve' },
+    { status: 'Closed', extra: { resolved_at: oldResolvedAt }, resolved: 'preserve' },
+  ])('commits the accepted reply and correct ticket state/timestamps together: %j', async ({ status, extra, resolved }) => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(acceptedAt));
+    const before = seedTicket(status, extra);
+    const result = await invoke('post');
+    expect(result).toMatchObject({ status: 200, body: { duplicate: false, reply: { id: replyId,
+      state: 'accepted', updated_date: acceptedAt, provider_message_id: 'smtp-provider-id' } } });
+    const acceptedPatch = { admin_reply: body.message, admin_reply_id: replyId, admin_reply_at: acceptedAt,
+      updated_date: acceptedAt, ...(status !== 'Closed' ? { status: 'Resolved',
+        resolved_at: resolved === 'new' ? acceptedAt : oldResolvedAt } : {}) };
+    expect(data(ticketPath())).toEqual({ ...before, ...acceptedPatch, support_reply_in_flight: null });
+    expect(data(replyPath())).toEqual(result.body.reply);
+    expect(transactionCommits).toHaveLength(2);
+    expect(transactionCommits[0]).toEqual([
+      { path: replyPath(), patch: expect.objectContaining({ state: 'sending' }) },
+      { path: ticketPath(), patch: { support_reply_in_flight: replyId } },
+    ]);
+    const terminal = transactionCommits[1];
+    expect(terminal.filter(write => write.path === replyPath())).toEqual([
+      { path: replyPath(), patch: result.body.reply },
+    ]);
+    expect(Object.assign({}, ...terminal.filter(write => write.path === ticketPath()).map(write => write.patch)))
+      .toEqual({ ...acceptedPatch, support_reply_in_flight: null });
+    expect(mocks.sendMail).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['Open', 'In Progress', 'Resolved', 'Closed'])('replays an already accepted request without resolving or rewriting a %s ticket', async status => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(acceptedAt));
+    seedTicket(status, { resolved_at: oldResolvedAt });
+    const existingReply = { id: replyId, request_id: requestId, message: body.message, author: actor,
+      recipient: 'rider@example.com', sender: 'HY3N <hello@ridehy3n.com>', subject: 'Trip question',
+      state: 'accepted', created_date: reservedAt, updated_date: oldUpdatedAt };
+    put(replyPath(), existingReply);
+    const before = structuredClone(documents);
+    expect(await invoke('post')).toMatchObject({ status: 200, body: { duplicate: true, reply: existingReply } });
+    vi.setSystemTime(new Date('2026-12-02T20:00:00.000Z'));
+    expect(await invoke('post')).toMatchObject({ status: 200, body: { duplicate: true, reply: existingReply } });
+    expect(documents).toEqual(before);
+    expect(transactionCommits.every(commit => commit.length === 0)).toBe(true);
+    expect(mocks.sendMail).not.toHaveBeenCalled(); expect(mocks.createTransport).not.toHaveBeenCalled();
+  });
+});
+
 describe('atomic reservations, idempotency and per-ticket locks', () => {
   it('uses deterministic collision-resistant keys scoped to ticket, administrator and request', () => {
     expect(replyId).toMatch(/^[a-f0-9]{64}$/);
@@ -331,18 +406,26 @@ describe('atomic reservations, idempotency and per-ticket locks', () => {
     expect(mocks.sendMail).toHaveBeenCalledTimes(1);
   });
 
-  it('replays an in-flight identical request and blocks another key until acceptance', async () => {
+  it.each(['Open', 'In Progress'])('keeps %s and all timestamps unchanged while SMTP is in flight, including duplicate requests', async status => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(reservedAt));
+    const before = seedTicket(status, { resolved_at: oldResolvedAt });
     const started = deferred<void>(); const completion = deferred<any>();
     mocks.sendMail.mockImplementationOnce(() => { started.resolve(); return completion.promise; });
     const first = invoke('post'); await started.promise;
-    expect(data(ticketPath())?.support_reply_in_flight).toBe(replyId);
+    expect(data(ticketPath())).toEqual({ ...before, support_reply_in_flight: replyId });
+    expect(data(replyPath())).toMatchObject({ state: 'sending', created_date: reservedAt });
+    expect(data(replyPath())).not.toHaveProperty('updated_date');
     const duplicate = await invoke('post');
     expect(duplicate).toMatchObject({ status: 202, body: { duplicate: true, reply: { id: replyId, state: 'sending' } } });
     expect((await invoke('post', { body: { ...body, requestId: otherRequestId } })).status).toBe(409);
+    expect(data(ticketPath())).toEqual({ ...before, support_reply_in_flight: replyId });
     expect(mocks.sendMail).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(new Date(acceptedAt));
     completion.resolve({ accepted: ['rider@example.com'], messageId: 'accepted-after-wait' });
-    expect((await first).status).toBe(200);
-    expect(data(ticketPath())?.support_reply_in_flight).toBeNull();
+    expect(await first).toMatchObject({ status: 200, body: { reply: { state: 'accepted', updated_date: acceptedAt } } });
+    expect(data(ticketPath())).toEqual({ ...before, support_reply_in_flight: null, status: 'Resolved',
+      admin_reply: body.message, admin_reply_id: replyId, admin_reply_at: acceptedAt,
+      updated_date: acceptedAt, resolved_at: acceptedAt });
   });
 
   it('retries conflicting simultaneous reservations and sends exactly once for the same key', async () => {
@@ -379,6 +462,57 @@ describe('atomic reservations, idempotency and per-ticket locks', () => {
     expect(mocks.sendMail).toHaveBeenCalledTimes(2);
   });
 
+  it.each(['Open', 'In Progress', 'Resolved', 'Closed'])('allows an explicit failed-send retry on %s but preserves the original resolution time on subsequent acceptance', async status => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(reservedAt));
+    const before = seedTicket(status, status === 'Resolved' || status === 'Closed' ? { resolved_at: oldResolvedAt } : {});
+    mocks.sendMail.mockRejectedValueOnce(Object.assign(new Error('auth failed'), { code: 'EAUTH' }));
+    expect((await invoke('post')).body.reply.state).toBe('failed');
+    expect(data(ticketPath())).toEqual({ ...before, support_reply_in_flight: null });
+    vi.setSystemTime(new Date(acceptedAt));
+    const retry = await invoke('post', { body: { ...body, requestId: otherRequestId } });
+    const retryId = supportReplyIdentifier(ticketId, actor, otherRequestId);
+    const resolvedAt = status === 'Resolved' || status === 'Closed' ? oldResolvedAt : acceptedAt;
+    expect(retry).toMatchObject({ status: 200, body: { duplicate: false, reply: { id: retryId, state: 'accepted' } } });
+    expect(data(ticketPath())).toEqual({ ...before, support_reply_in_flight: null,
+      status: status === 'Closed' ? 'Closed' : 'Resolved', resolved_at: resolvedAt,
+      admin_reply: body.message, admin_reply_id: retryId, admin_reply_at: acceptedAt, updated_date: acceptedAt });
+    vi.setSystemTime(new Date('2026-12-02T20:00:00.000Z'));
+    const acceptedSnapshot = structuredClone(documents);
+    expect((await invoke('post', { body: { ...body, requestId: otherRequestId } })).body.duplicate).toBe(true);
+    expect(documents).toEqual(acceptedSnapshot);
+    const next = await invoke('post', { body: { ...body, requestId: '33333333-3333-4333-8333-333333333333' } });
+    expect(next.status).toBe(200);
+    expect(data(ticketPath())).toMatchObject({ status: status === 'Closed' ? 'Closed' : 'Resolved',
+      resolved_at: resolvedAt, admin_reply_at: '2026-12-02T20:00:00.000Z', updated_date: '2026-12-02T20:00:00.000Z' });
+    expect(mocks.sendMail).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['Open', 'In Progress', 'Resolved', 'Closed'].flatMap(status =>
+    [false, true].flatMap(hasResolvedAt => [
+      { status, hasResolvedAt, state: 'failed', code: 'EAUTH', httpStatus: 502 },
+      { status, hasResolvedAt, state: 'unknown', code: 'ETIMEDOUT', httpStatus: 202 },
+    ])))('preserves status, timestamps, saved reply and all metadata for non-accepted delivery: %j', async ({ status, hasResolvedAt, state, code, httpStatus }) => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(acceptedAt));
+    const before = seedTicket(status, hasResolvedAt ? { resolved_at: oldResolvedAt } : {});
+    mocks.sendMail.mockRejectedValue(Object.assign(new Error('private SMTP detail'), { code }));
+    const result = await invoke('post');
+    expect(result).toMatchObject({ status: httpStatus, body: { duplicate: false, reply: { state, updated_date: acceptedAt } } });
+    expect(data(ticketPath())).toEqual({ ...before, support_reply_in_flight: state === 'unknown' ? replyId : null });
+    if (!hasResolvedAt) expect(data(ticketPath())).not.toHaveProperty('resolved_at');
+    expect(data(replyPath())).not.toHaveProperty('provider_message_id');
+    const after = structuredClone(documents);
+    vi.setSystemTime(new Date('2026-12-02T20:00:00.000Z'));
+    expect(await invoke('post')).toMatchObject({ status: httpStatus, body: { duplicate: true, reply: result.body.reply } });
+    expect(documents).toEqual(after); expect(mocks.sendMail).toHaveBeenCalledTimes(1);
+    expect(transactionCommits.flat().filter(write => write.path === ticketPath()))
+      .toEqual([{ path: ticketPath(), patch: { support_reply_in_flight: replyId } },
+        ...(state === 'failed' ? [{ path: ticketPath(), patch: { support_reply_in_flight: null } }] : [])]);
+    if (state === 'unknown') {
+      expect((await invoke('post', { body: { ...body, requestId: otherRequestId } })).status).toBe(409);
+      expect(documents).toEqual(after);
+    }
+  });
+
   it('preserves unknown delivery and its lock, retaining the saved draft and blocking blind resends', async () => {
     mocks.sendMail.mockRejectedValue(Object.assign(new Error('private timeout detail'), { code: 'ETIMEDOUT' }));
     const first = await invoke('post');
@@ -390,14 +524,32 @@ describe('atomic reservations, idempotency and per-ticket locks', () => {
     expect(mocks.sendMail).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps sending plus its lock after SMTP acceptance but persistence failure, without resending', async () => {
+  it.each(['Open', 'In Progress', 'Resolved', 'Closed'].flatMap(status => [
+    { status, state: 'accepted', code: undefined },
+    { status, state: 'failed', code: 'EAUTH' },
+    { status, state: 'unknown', code: 'ETIMEDOUT' },
+  ]))('retains the entire pre-terminal state and lock after a failed Firestore commit: %j', async ({ status, code }) => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(acceptedAt));
+    const before = seedTicket(status, { resolved_at: oldResolvedAt });
+    let reservedSnapshot: Map<string, Item> | undefined;
+    mocks.sendMail.mockImplementationOnce(async () => {
+      reservedSnapshot = structuredClone(documents);
+      if (code) throw Object.assign(new Error('private SMTP error'), { code });
+      return { accepted: ['rider@example.com'], messageId: 'accepted-but-not-persisted' };
+    });
     failTerminalCommit = true;
     const first = await invoke('post');
     expect(first.status).toBe(503); expect(first.body.error).not.toContain('private provider');
+    expect(reservedSnapshot).toBeDefined(); expect(documents).toEqual(reservedSnapshot);
     expect(data(replyPath())?.state).toBe('sending');
-    expect(data(ticketPath())).toMatchObject({ support_reply_in_flight: replyId, status: 'Open', admin_reply: 'Legacy saved draft' });
+    expect(data(replyPath())).not.toHaveProperty('updated_date');
+    expect(data(replyPath())).not.toHaveProperty('provider_message_id');
+    expect(data(ticketPath())).toEqual({ ...before, support_reply_in_flight: replyId });
+    expect(transactionCommits).toHaveLength(1);
+    failTerminalCommit = false; vi.setSystemTime(new Date('2026-12-02T20:00:00.000Z'));
     expect(await invoke('post')).toMatchObject({ status: 202, body: { duplicate: true, reply: { state: 'sending' } } });
     expect((await invoke('post', { body: { ...body, requestId: otherRequestId } })).status).toBe(409);
+    expect(documents).toEqual(reservedSnapshot);
     expect(mocks.sendMail).toHaveBeenCalledTimes(1);
   });
 
@@ -426,10 +578,21 @@ describe('atomic reservations, idempotency and per-ticket locks', () => {
     expect(data(replyPath())).not.toHaveProperty('provider_message_id'); expect(mocks.close).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['Closed', 'Resolved', 'In Progress'])('preserves %s ticket status after accepted mail', async status => {
-    put(ticketPath(), { ...data(ticketPath()), status });
+  it.each(['Closed', 'Resolved'])('preserves %s and its existing resolution timestamp after accepted mail', async status => {
+    const before = seedTicket(status, { resolved_at: oldResolvedAt });
     expect((await invoke('post')).status).toBe(200);
-    expect(data(ticketPath())).toMatchObject({ status, support_reply_in_flight: null, admin_reply: body.message });
+    const accepted = data(replyPath())!.updated_date;
+    expect(data(ticketPath())).toEqual({ ...before, status, resolved_at: oldResolvedAt,
+      support_reply_in_flight: null, admin_reply: body.message, admin_reply_id: replyId,
+      admin_reply_at: accepted, updated_date: accepted });
+  });
+
+  it('resolves an In Progress ticket only after accepted mail', async () => {
+    seedTicket('In Progress');
+    expect((await invoke('post')).status).toBe(200);
+    const accepted = data(replyPath())!.updated_date;
+    expect(data(ticketPath())).toMatchObject({ status: 'Resolved', resolved_at: accepted,
+      admin_reply_at: accepted, updated_date: accepted, support_reply_in_flight: null });
   });
 
   it('treats unexpected injected sender exceptions as unknown, not definite failure', async () => {
