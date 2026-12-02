@@ -1,8 +1,7 @@
 import type { Request, Response } from 'express';
 import { adminFirestore, getAdminAuth } from './firebaseAdmin';
 import { requireAdministratorAccessCode } from './adminAccessCode';
-
-const OWNER_EMAIL = 'yawgad23@gmail.com';
+import { isAdministratorOwner } from './adminOwners';
 
 function bearerToken(request: Request): string {
   const value = String(request.headers.authorization || '');
@@ -11,7 +10,7 @@ function bearerToken(request: Request): string {
 }
 
 export async function hasAdministratorEmailAccess(email: string): Promise<boolean> {
-  if (email.toLowerCase() === OWNER_EMAIL) return true;
+  if (isAdministratorOwner(email)) return true;
   const normalizedEmail = email.toLowerCase();
   const canonical = await adminFirestore.get('admin_access', normalizedEmail);
   // A canonical revoke or incomplete provisioning must never be bypassed by

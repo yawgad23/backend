@@ -1,6 +1,7 @@
 import type { Express, Request, Response } from 'express';
 import { adminFirestore } from './firebaseAdmin';
 import { requireAdministrator } from './adminAuthorization';
+import { ADMINISTRATOR_OWNER_EMAILS, isAdministratorOwner } from './adminOwners';
 import { administratorCreationInput, AdministratorCreationError, claimAdministratorCreationAttempt,
   createAdministrator, setAdministratorAccess } from './administratorProvisioning';
 import { changeGlobalDriverCommissionWaiver, DriverCommissionWaiverError, readGlobalDriverCommissionWaiver } from './driverCommissionWaiver';
@@ -23,13 +24,8 @@ import {
   visibleGlobalDriverFeeBypass,
 } from './driverFeeGlobalBypass';
 
-const OWNER_EMAIL = 'yawgad23@gmail.com';
 const ACCESS_COLLECTION = 'admin_access';
 const SERVICE_TYPES: DriverServiceType[] = ['car', 'okada', 'delivery'];
-
-function isOwner(email: string) {
-  return email.trim().toLowerCase() === OWNER_EMAIL;
-}
 
 function cleanEmail(value: unknown) {
   const email = String(value || '').trim().toLowerCase();
@@ -53,7 +49,7 @@ function accessRecord(record: Record<string, any>) {
 async function ownerOnly(request: Request, response: Response) {
   const adminEmail = await requireAdministrator(request, response);
   if (!adminEmail) return null;
-  if (!isOwner(adminEmail)) {
+  if (!isAdministratorOwner(adminEmail)) {
     response.status(403).json({ error: 'Only the HY3N account owner can manage administrator access.' });
     return null;
   }
@@ -79,7 +75,7 @@ export function registerAdminSettingsRoutes(app: Express) {
         today,
       );
       response.json({
-        administrator: { email: adminEmail, canManageAccess: isOwner(adminEmail) },
+        administrator: { email: adminEmail, canManageAccess: isAdministratorOwner(adminEmail) },
         platformFees: fees,
         fareRates,
         globalDriverFeeBypass: globalFeeBypass,
@@ -208,9 +204,9 @@ export function registerAdminSettingsRoutes(app: Express) {
         const current = byEmail.get(normalized.email);
         if (!current || normalized.id === normalized.email) byEmail.set(normalized.email, normalized);
       }
-      byEmail.set(OWNER_EMAIL, {
-        id: OWNER_EMAIL,
-        email: OWNER_EMAIL,
+      for (const ownerEmail of ADMINISTRATOR_OWNER_EMAILS) byEmail.set(ownerEmail, {
+        id: ownerEmail,
+        email: ownerEmail,
         name: 'HY3N account owner',
         phone: '',
         role: 'owner',
@@ -255,7 +251,7 @@ export function registerAdminSettingsRoutes(app: Express) {
       response.status(400).json({ error: 'Enter a valid administrator email address.' });
       return;
     }
-    if (email === OWNER_EMAIL && !isActive) {
+    if (isAdministratorOwner(email) && !isActive) {
       response.status(400).json({ error: 'The HY3N account owner cannot be revoked.' });
       return;
     }

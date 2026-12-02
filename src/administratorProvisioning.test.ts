@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import express from 'express';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,13 +11,18 @@ vi.mock('firebase-admin/app', () => ({ getApps: () => [{}], initializeApp: vi.fn
 vi.mock('firebase-admin/firestore', () => ({ getFirestore: () => mocks.db, FieldPath: { documentId: () => '__name__' } }));
 vi.mock('firebase-admin/auth', () => ({ getAuth: () => mocks.auth }));
 import { registerAdminSettingsRoutes } from './adminSettingsRoutes';
-import { createAdministratorAccessProof } from './adminAccessCode';
+import { createAdministratorAccessProof, registerAdminAccessCodeRoutes } from './adminAccessCode';
 import { hasAdministratorEmailAccess } from './adminAuthorization';
 import { adminFirestore } from './firebaseAdmin';
 import { contactClaimDocumentId } from './accountContactClaims';
 import { administratorCreationInput, claimAdministratorCreationAttempt, ADMINISTRATOR_CREATION_LIMITS } from './administratorProvisioning';
 
 const owner = 'yawgad23@gmail.com';
+const secondOwner = 'nanayawgad23@gmail.com';
+const ownerIdentities = [
+  { token: 'owner', email: owner, uid: 'owner-uid' },
+  { token: 'second-owner', email: secondOwner, uid: 'second-owner-uid' },
+] as const;
 const email = 'new-admin@example.com';
 const phone = '+233241220725';
 const password = 'Test-Only-Strong-Password9';
@@ -89,7 +95,7 @@ async function runTransaction(callback: (tx: any) => Promise<any>) {
 let server: ReturnType<ReturnType<typeof express>['listen']>;
 let origin: string;
 beforeAll(async () => {
-  const app = express(); app.use(express.json()); registerAdminSettingsRoutes(app);
+  const app = express(); app.use(express.json()); registerAdminAccessCodeRoutes(app); registerAdminSettingsRoutes(app);
   server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
   origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -103,6 +109,7 @@ beforeEach(() => {
   mocks.auth.verifyIdToken.mockImplementation(async (token: string) => {
     if (token === 'bad') throw new Error('invalid');
     if (token === 'owner') return { uid: 'owner-uid', email: owner };
+    if (token === 'second-owner') return { uid: 'second-owner-uid', email: secondOwner };
     if (token === 'admin') return { uid: 'other-admin-uid', email: 'other-admin@example.com' };
     return { uid: 'rider', email: 'rider@example.com' };
   });
@@ -115,7 +122,8 @@ beforeEach(() => {
   put('admin_access', 'other-admin@example.com', { email: 'other-admin@example.com', is_active: true });
 });
 function headers(token = 'owner', proof?: string) {
-  const identity = token === 'admin' ? 'other-admin@example.com' : token === 'rider' ? 'rider@example.com' : owner;
+  const identity = token === 'second-owner' ? secondOwner
+    : token === 'admin' ? 'other-admin@example.com' : token === 'rider' ? 'rider@example.com' : owner;
   return { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json',
     'x-hy3n-admin-access': proof ?? createAdministratorAccessProof(identity, 'test-code', Date.now() + 60_000) };
 }
@@ -123,8 +131,12 @@ async function post(input: any = body(), requestHeaders: any = headers()) {
   const response = await fetch(`${origin}/api/admin/administrators`, { method: 'POST', headers: requestHeaders, body: JSON.stringify(input) });
   return { status: response.status, body: await response.json() as any };
 }
-async function access(isActive: boolean, target = email) {
-  const response = await fetch(`${origin}/api/admin/access/${encodeURIComponent(target)}`, { method: 'PUT', headers: headers(), body: JSON.stringify({ isActive }) });
+async function access(isActive: boolean, target = email, token = 'owner') {
+  const response = await fetch(`${origin}/api/admin/access/${encodeURIComponent(target)}`, { method: 'PUT', headers: headers(token), body: JSON.stringify({ isActive }) });
+  return { status: response.status, body: await response.json() as any };
+}
+async function get(path: string, requestHeaders: any = headers()) {
+  const response = await fetch(`${origin}${path}`, { headers: requestHeaders });
   return { status: response.status, body: await response.json() as any };
 }
 function assertBlocked() {
@@ -132,12 +144,125 @@ function assertBlocked() {
   expect(read('admin_access')?.provisioning_status).not.toBe('complete');
 }
 
+describe('both server-owned administrator identities', () => {
+  it.each(ownerIdentities)('accepts verified $email without database grants and issues an identity-bound code proof', async ({ token, email: ownerEmail }) => {
+    const before = structuredClone(store);
+    const session = await get('/api/admin/session', headers(token, ''));
+    expect(session).toEqual({ status: 200, body: { administrator: ownerEmail, accessCodeRequired: true, accessGranted: false } });
+    const verification = await fetch(`${origin}/api/admin/access-code/verify`, {
+      method: 'POST', headers: headers(token, ''), body: JSON.stringify({ accessCode: 'test-code' }),
+    });
+    expect(verification.status).toBe(200);
+    const verified = await verification.json() as any;
+    expect(verified.accessProof).toEqual(expect.any(String));
+    expect((await get('/api/admin/settings', headers(token, verified.accessProof))).body.administrator)
+      .toEqual({ email: ownerEmail, canManageAccess: true });
+    const otherToken = token === 'owner' ? 'second-owner' : 'owner';
+    expect((await get('/api/admin/settings', headers(otherToken, verified.accessProof))).status).toBe(401);
+    expect(store).toEqual(before);
+    expect(mocks.auth.createUser).not.toHaveBeenCalled(); expect(mocks.auth.updateUser).not.toHaveBeenCalled();
+  });
+
+  it.each(ownerIdentities)('overlays both protected owners for $email even when canonical and legacy records disagree', async ({ token, email: ownerEmail }) => {
+    for (const [index, protectedEmail] of [owner, secondOwner].entries()) {
+      put('admin_access', protectedEmail, { email: protectedEmail, role: 'admin', is_active: false, provisioning_status: 'failed', name: 'Old revoked row' });
+      put('admin_access', `legacy-owner-${index}`, { email: ` ${protectedEmail.toUpperCase()} `, role: 'admin', is_active: true });
+    }
+    put('rider_profiles', 'second-owner-uid', { email: secondOwner, user_id: 'second-owner-uid', name: 'Existing rider', role: 'rider' });
+    put('driver_profiles', 'second-owner-existing-driver', { email: secondOwner, user_id: 'existing-driver', role: 'driver' });
+    const before = structuredClone(store);
+    const settings = await get('/api/admin/settings', headers(token));
+    expect(settings.status).toBe(200);
+    expect(settings.body.administrator).toEqual({ email: ownerEmail, canManageAccess: true });
+    const listing = await get('/api/admin/access', headers(token));
+    expect(listing.status).toBe(200);
+    for (const protectedEmail of [owner, secondOwner]) {
+      const rows = listing.body.administrators.filter((record: any) => record.email === protectedEmail);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ id: protectedEmail, email: protectedEmail, role: 'owner', isActive: true });
+      expect(await hasAdministratorEmailAccess(` ${protectedEmail.toUpperCase()} `)).toBe(true);
+    }
+    expect(store).toEqual(before);
+    expect(mocks.auth.createUser).not.toHaveBeenCalled(); expect(mocks.auth.updateUser).not.toHaveBeenCalled();
+    expect(mocks.auth.revokeRefreshTokens).not.toHaveBeenCalled();
+  });
+
+  it.each(ownerIdentities)('lists both owner rows for $email when no owner access documents exist', async ({ token }) => {
+    const before = structuredClone(store);
+    const result = await get('/api/admin/access', headers(token));
+    expect(result.status).toBe(200);
+    expect(result.body.administrators.filter((record: any) => record.role === 'owner').map((record: any) => record.email).sort())
+      .toEqual([owner, secondOwner].sort());
+    expect(store).toEqual(before);
+  });
+
+  it.each(ownerIdentities.flatMap(({ token }) => [owner, secondOwner].map((target) => ({ token, target }))))
+    ('$token cannot revoke protected $target, including normalized input', async ({ token, target }) => {
+      put('admin_access', target, { email: target, is_active: false, role: 'admin' });
+      const before = structuredClone(store);
+      for (const spelling of [target, ` ${target.toUpperCase()} `]) {
+        expect((await access(false, spelling, token)).status).toBe(400);
+      }
+      expect(store).toEqual(before);
+      expect(await hasAdministratorEmailAccess(target)).toBe(true);
+      expect(mocks.auth.createUser).not.toHaveBeenCalled(); expect(mocks.auth.updateUser).not.toHaveBeenCalled();
+      expect(mocks.auth.revokeRefreshTokens).not.toHaveBeenCalled();
+    });
+
+  it.each(ownerIdentities)('lets $email manage ordinary access without changing owner accounts, roles, or passwords', async ({ token }) => {
+    const existingOwnerRecords = [
+      ['admin_access', secondOwner, { email: secondOwner, role: 'admin', is_active: false, user_id: 'second-owner-uid' }],
+      ['rider_profiles', 'second-owner-uid', { email: secondOwner, role: 'rider', user_id: 'second-owner-uid' }],
+      ['driver_profiles', 'existing-driver', { email: secondOwner, role: 'driver', user_id: 'existing-driver' }],
+    ] as const;
+    for (const [collection, id, record] of existingOwnerRecords) put(collection, id, record);
+    const before = new Map(existingOwnerRecords.map(([collection, id]) => [`${collection}/${id}`, structuredClone(store.get(`${collection}/${id}`))]));
+    expect((await access(true, 'managed-admin@example.com', token)).status).toBe(200);
+    expect((await access(false, 'managed-admin@example.com', token)).status).toBe(200);
+    for (const [path, record] of before) expect(store.get(path)).toEqual(record);
+    expect(mocks.auth.createUser).not.toHaveBeenCalled(); expect(mocks.auth.updateUser).not.toHaveBeenCalled();
+    expect(mocks.auth.revokeRefreshTokens).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'yawgad23+owner@gmail.com', 'nanayawgad23+owner@gmail.com', 'nanayawgad23@gmail.com.evil.test',
+    'nanayawgad23@googlemail.com', 'nanayawgad23@gmail.co',
+  ])('does not recognize lookalike verified email %s as an owner, even with forged owner fields', async (lookalike) => {
+    mocks.auth.verifyIdToken.mockResolvedValue({ uid: 'lookalike-uid', email: lookalike, role: 'owner', ownerEmail: secondOwner });
+    const requestHeaders = headers('lookalike', createAdministratorAccessProof(lookalike, 'test-code', Date.now() + 60_000));
+    expect((await get('/api/admin/settings', requestHeaders)).status).toBe(403);
+    put('admin_access', lookalike, { email: lookalike, role: 'owner', is_active: true });
+    const before = structuredClone(store);
+    const settings = await get('/api/admin/settings', requestHeaders);
+    expect(settings.status).toBe(200);
+    expect(settings.body.administrator).toEqual({ email: lookalike, canManageAccess: false });
+    expect((await get('/api/admin/access', requestHeaders)).status).toBe(403);
+    expect((await post({ ...body(), role: 'owner', ownerEmail: secondOwner, uid: 'second-owner-uid' }, requestHeaders)).status).toBe(403);
+    expect(store).toEqual(before); expect(mocks.auth.createUser).not.toHaveBeenCalled();
+  });
+
+  it('keeps ordinary administrator settings access but rejects owner-only listing, creation, and updates', async () => {
+    const before = structuredClone(store);
+    const settings = await get('/api/admin/settings', headers('admin'));
+    expect(settings.status).toBe(200);
+    expect(settings.body.administrator).toEqual({ email: 'other-admin@example.com', canManageAccess: false });
+    expect((await get('/api/admin/access', headers('admin'))).status).toBe(403);
+    expect((await post(body(), headers('admin'))).status).toBe(403);
+    expect((await access(true, email, 'admin')).status).toBe(403);
+    expect(store).toEqual(before); expect(mocks.auth.createUser).not.toHaveBeenCalled();
+  });
+});
+
 describe('administrator creation protected route and validation', () => {
   it.each([
     ['anonymous', {}, 401], ['bad token', headers('bad'), 401], ['non-admin', headers('rider'), 403],
     ['non-owner admin', headers('admin'), 403], ['missing proof', headers('owner', ''), 401],
     ['invalid proof', headers('owner', 'invalid'), 401],
     ['another identity proof', headers('owner', createAdministratorAccessProof('other-admin@example.com', 'test-code', Date.now() + 60_000)), 401],
+    ['second owner missing proof', headers('second-owner', ''), 401],
+    ['second owner invalid proof', headers('second-owner', 'invalid'), 401],
+    ['second owner with first owner proof', headers('second-owner', createAdministratorAccessProof(owner, 'test-code', Date.now() + 60_000)), 401],
+    ['first owner with second owner proof', headers('owner', createAdministratorAccessProof(secondOwner, 'test-code', Date.now() + 60_000)), 401],
   ])('rejects %s before any write or Auth creation', async (_label, requestHeaders, status) => {
     const before = structuredClone(store);
     const result = await post(body(), requestHeaders);
@@ -150,14 +275,14 @@ describe('administrator creation protected route and validation', () => {
     expect((await post(body(), headers('admin'))).status).toBe(401);
     expect(store).toEqual(before); expect(mocks.auth.createUser).not.toHaveBeenCalled();
   });
-  it('creates only a new disabled Auth account then enables it and returns the exact safe contract', async () => {
-    const result = await post({ ...body(), name: '  New Administrator  ', email: '  NEW-ADMIN@EXAMPLE.COM ' });
+  it.each(ownerIdentities)('creates only a new disabled Auth account for $email then enables it and returns the exact safe contract', async ({ token, email: ownerEmail }) => {
+    const result = await post({ ...body(), name: '  New Administrator  ', email: '  NEW-ADMIN@EXAMPLE.COM ' }, headers(token));
     expect(result.status).toBe(201);
     expect(result.body).toEqual({ administrator: { id: email, email, name: 'New Administrator', phone, role: 'admin', isActive: true, userId: expect.stringMatching(/^admin_/) } });
     const uid = result.body.administrator.userId;
     expect(mocks.auth.createUser).toHaveBeenCalledWith({ uid, email, phoneNumber: phone, displayName: 'New Administrator', password, disabled: true });
     expect(mocks.auth.updateUser).toHaveBeenCalledWith(uid, { disabled: false });
-    expect(read('admin_access')).toMatchObject({ provisioning_status: 'complete', is_active: true, user_id: uid });
+    expect(read('admin_access')).toMatchObject({ provisioning_status: 'complete', is_active: true, user_id: uid, created_by: ownerEmail, updated_by: ownerEmail });
     expect([...store.keys()].filter((path) => path.startsWith('account_contact_claims/'))).toHaveLength(4);
     expect(JSON.stringify([...store])).not.toContain(password);
     expect(read(ADMINISTRATOR_CREATION_LIMITS, [...store.keys()].find((path) => path.startsWith(`${ADMINISTRATOR_CREATION_LIMITS}/`))!.split('/')[1])?.attempts).toHaveLength(1);
@@ -194,9 +319,26 @@ describe('administrator creation protected route and validation', () => {
 });
 
 describe('distributed fail-closed owner rate limit', () => {
-  it('counts validation failures too and permits only 10 attempts per 15 minutes', async () => {
-    for (let index = 0; index < 10; index++) expect((await post({})).status).toBe(400);
-    expect((await post()).status).toBe(429); expect(mocks.auth.createUser).not.toHaveBeenCalled();
+  it.each(ownerIdentities)('counts validation failures for $email and permits only 10 attempts per 15 minutes', async ({ token }) => {
+    for (let index = 0; index < 10; index++) expect((await post({}, headers(token))).status).toBe(400);
+    expect((await post(body(), headers(token))).status).toBe(429); expect(mocks.auth.createUser).not.toHaveBeenCalled();
+  });
+  it('keeps the owners in distinct verified-UID rate buckets and ignores all caller-supplied owner identity fields', async () => {
+    for (const { token, uid, email: ownerEmail } of ownerIdentities) {
+      const requestHeaders = { ...headers(token), 'x-user-id': 'forged-common-uid', 'x-owner-email': secondOwner };
+      const input = { ...body(), password: '', uid: 'forged-common-uid', userId: 'forged-common-uid', email: ownerEmail, ownerEmail: secondOwner };
+      expect((await post(input, requestHeaders)).status).toBe(400);
+      const digest = createHash('sha256').update(uid).digest('hex');
+      expect(read(ADMINISTRATOR_CREATION_LIMITS, digest)?.attempts).toHaveLength(1);
+    }
+    const paths = [...store.keys()].filter((path) => path.startsWith(`${ADMINISTRATOR_CREATION_LIMITS}/`));
+    expect(paths).toHaveLength(2);
+    expect(read(ADMINISTRATOR_CREATION_LIMITS, createHash('sha256').update('forged-common-uid').digest('hex'))).toBeUndefined();
+    for (let index = 1; index < 10; index++) expect((await post({}, headers('owner'))).status).toBe(400);
+    expect((await post({}, headers('owner'))).status).toBe(429);
+    expect((await post({}, headers('second-owner'))).status).toBe(400);
+    expect(read(ADMINISTRATOR_CREATION_LIMITS, createHash('sha256').update('second-owner-uid').digest('hex'))?.attempts).toHaveLength(2);
+    expect(mocks.auth.createUser).not.toHaveBeenCalled();
   });
   it('serializes concurrent requests through transactions', async () => {
     const results = await Promise.all(Array.from({ length: 12 }, () => claimAdministratorCreationAttempt('owner-uid').then(() => 200, (e) => e.status)));
@@ -229,12 +371,23 @@ describe('distributed fail-closed owner rate limit', () => {
 });
 
 describe('duplicate contacts and provisioning races', () => {
-  it.each(['email', 'phone', 'owner'])('never modifies an existing Auth account (%s)', async (kind) => {
+  it.each(ownerIdentities.flatMap(({ token }) => ['email', 'phone', 'owner', 'second-owner'].map((kind) => ({ token, kind }))))
+    ('never modifies an existing Auth account as $token ($kind)', async ({ token, kind }) => {
     if (kind === 'email') mocks.auth.getUserByEmail.mockResolvedValue({ uid: 'existing' });
     if (kind === 'phone') mocks.auth.getUserByPhoneNumber.mockResolvedValue({ uid: 'existing' });
-    const result = await post(kind === 'owner' ? { ...body(), email: owner } : body());
+    const result = await post(kind === 'owner' ? { ...body(), email: owner } : kind === 'second-owner' ? { ...body(), email: secondOwner } : body(), headers(token));
     expect(result.status).toBe(409); expect(mocks.auth.createUser).not.toHaveBeenCalled(); expect(mocks.auth.updateUser).not.toHaveBeenCalled();
   });
+  it.each(ownerIdentities.flatMap(({ token }) => [owner, secondOwner].map((target) => ({ token, target }))))
+    ('protects reserved owner email $target from normalized duplicate input by $token before Auth lookup', async ({ token, target }) => {
+      const before = structuredClone(store);
+      const result = await post({ ...body(), email: ` ${target.toUpperCase()} ` }, headers(token));
+      expect(result.status).toBe(409); expect(result.body.code).toBe('ADMINISTRATOR_CONTACT_IN_USE');
+      expect(mocks.auth.getUserByEmail).not.toHaveBeenCalled(); expect(mocks.auth.getUserByPhoneNumber).not.toHaveBeenCalled();
+      expect(mocks.auth.createUser).not.toHaveBeenCalled(); expect(mocks.auth.updateUser).not.toHaveBeenCalled();
+      expect(mocks.auth.revokeRefreshTokens).not.toHaveBeenCalled();
+      expect(new Map([...store].filter(([path]) => !path.startsWith(`${ADMINISTRATOR_CREATION_LIMITS}/`)))).toEqual(before);
+    });
   it.each([
     ['rider_profiles', { email: ' NEW-ADMIN@EXAMPLE.COM ', user_id: 'rider' }],
     ['driver_profiles', { phone: '0241220725', user_id: 'driver' }],
@@ -273,10 +426,10 @@ describe('duplicate contacts and provisioning races', () => {
     expect(results.map((r) => r.status).sort()).toEqual([201, 409]);
     expect(mocks.auth.createUser).toHaveBeenCalledTimes(1);
   });
-  it('never resets a successfully provisioned account on replay', async () => {
-    expect((await post()).status).toBe(201);
+  it.each(ownerIdentities)('never resets a successfully provisioned account on replay by $email', async ({ token }) => {
+    expect((await post(body(), headers(token))).status).toBe(201);
     const creates = mocks.auth.createUser.mock.calls.length; const updates = mocks.auth.updateUser.mock.calls.length;
-    expect((await post({ ...body(), password: 'Other-Test-Password9!' })).status).toBe(409);
+    expect((await post({ ...body(), password: 'Other-Test-Password9!' }, headers(token))).status).toBe(409);
     expect(mocks.auth.createUser).toHaveBeenCalledTimes(creates); expect(mocks.auth.updateUser).toHaveBeenCalledTimes(updates);
   });
   it('rejects an Auth uniqueness race without touching the existing Auth user', async () => {

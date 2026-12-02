@@ -1,12 +1,12 @@
-# Administrator password provisioning — local review only
+# Administrator password provisioning
 
-No deployment, live API calls, credentials, commits, or pushes were performed. The owner account remains `yawgad23@gmail.com`; its private password is not a universal password, account override, or new authentication mechanism. The existing extra dashboard access code is unchanged.
+The initial implementation was prepared and tested offline. Subsequent production release receipts are recorded separately. After explicit owner approval, the server-owned API owner list in `src/adminOwners.ts` includes both `yawgad23@gmail.com` and `nanayawgad23@gmail.com`. Both owner accounts are protected against revocation through this API. Their private passwords are not universal passwords, account overrides, or a new authentication mechanism. The extra dashboard access code is unchanged. This API role does not change Firebase project IAM or deploy Firestore/Storage rules.
 
 ## API contract
 
 `POST /api/admin/administrators`
 
-Headers: `Authorization: Bearer <Firebase ID token>` and `X-HY3N-Admin-Access: <existing short-lived signed dashboard proof>`. Both go through the existing `requireAdministrator`; only the owner email can proceed. Nothing in the body can select the actor, UID, role, or activation state.
+Headers: `Authorization: Bearer <Firebase ID token>` and `X-HY3N-Admin-Access: <existing short-lived signed dashboard proof>`. Both go through the existing `requireAdministrator`; only one of the two server-approved owner emails can proceed. Nothing in the body can select the actor, UID, role, or activation state.
 
 JSON body:
 

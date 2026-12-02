@@ -2,8 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { ADMIN_COLLECTIONS, adminFirestore, getAdminAuth, getAdminDb } from './firebaseAdmin';
 import { contactClaimDocumentId, normalizeAccountEmail, normalizeAccountPhone } from './accountContactClaims';
+import { isAdministratorOwner } from './adminOwners';
 
-export const ADMINISTRATOR_OWNER_EMAIL = 'yawgad23@gmail.com';
 export const ADMINISTRATOR_CREATION_LIMITS = 'administrator_creation_limits';
 const WINDOW_MS = 15 * 60 * 1000;
 const MAX_ATTEMPTS = 10;
@@ -70,7 +70,7 @@ function sameContact(record: Record<string, any>, input: AdministratorCreationIn
 }
 
 async function assertUnusedContacts(input: AdministratorCreationInput) {
-  if (input.email === ADMINISTRATOR_OWNER_EMAIL) throw conflict();
+  if (isAdministratorOwner(input.email)) throw conflict();
   const auth = getAdminAuth();
   for (const lookup of [() => auth.getUserByEmail(input.email), () => auth.getUserByPhoneNumber(input.phone)]) {
     try { await lookup(); } catch (error) {
@@ -94,7 +94,7 @@ async function assertUnusedContacts(input: AdministratorCreationInput) {
  * Failed/uncertain operations deliberately retain their locks for manual review.
  */
 export async function createAdministrator(input: AdministratorCreationInput, ownerEmail: string) {
-  if (ownerEmail !== ADMINISTRATOR_OWNER_EMAIL) throw new AdministratorCreationError(403, 'OWNER_REQUIRED',
+  if (!isAdministratorOwner(ownerEmail)) throw new AdministratorCreationError(403, 'OWNER_REQUIRED',
     'Only the HY3N account owner can create administrators.');
   const db = getAdminDb();
   const userId = `admin_${randomUUID()}`;
