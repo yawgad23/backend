@@ -14,13 +14,17 @@ export async function hasAdministratorEmailAccess(email: string): Promise<boolea
   if (email.toLowerCase() === OWNER_EMAIL) return true;
   const normalizedEmail = email.toLowerCase();
   const canonical = await adminFirestore.get('admin_access', normalizedEmail);
-  if (canonical?.is_active === true) return true;
+  // A canonical revoke or incomplete provisioning must never be bypassed by
+  // an older active row with a generated document ID.
+  if (canonical) return canonical.is_active === true
+    && (canonical.provisioning_status == null || canonical.provisioning_status === 'complete');
 
   // Older dashboard versions created administrator records with generated
   // document IDs. Recognize those active records during the migration, while
   // all new writes use the canonical email document ID.
   const legacyMatches = await adminFirestore.list('admin_access', { email: normalizedEmail }, null, 'desc', 5);
-  return legacyMatches.some((access) => access?.is_active === true);
+  return legacyMatches.some((access) => access?.is_active === true
+    && (access.provisioning_status == null || access.provisioning_status === 'complete'));
 }
 
 /** Verifies the Firebase identity plus server-side administrator record only. */
@@ -38,6 +42,9 @@ export async function requireAdministratorIdentity(request: Request, response: R
       response.status(403).json({ error: 'Administrator access is required.' });
       return null;
     }
+    // Verified server identity only; never accept a body/header UID for limits.
+    response.locals ||= {};
+    response.locals.administratorUid = decoded.uid;
     return email;
   } catch {
     response.status(401).json({ error: 'Your administrator session has expired. Please sign in again.' });

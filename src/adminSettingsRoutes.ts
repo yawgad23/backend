@@ -1,6 +1,8 @@
 import type { Express, Request, Response } from 'express';
 import { adminFirestore } from './firebaseAdmin';
 import { requireAdministrator } from './adminAuthorization';
+import { administratorCreationInput, AdministratorCreationError, claimAdministratorCreationAttempt,
+  createAdministrator, setAdministratorAccess } from './administratorProvisioning';
 import { changeGlobalDriverCommissionWaiver, DriverCommissionWaiverError, readGlobalDriverCommissionWaiver } from './driverCommissionWaiver';
 import {
   getDailyPlatformFee,
@@ -31,7 +33,7 @@ function isOwner(email: string) {
 
 function cleanEmail(value: unknown) {
   const email = String(value || '').trim().toLowerCase();
-  return /^\S+@\S+\.\S+$/.test(email) ? email : '';
+  return email.length <= 254 && !/[\/\\]/.test(email) && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : '';
 }
 
 function accessRecord(record: Record<string, any>) {
@@ -39,8 +41,10 @@ function accessRecord(record: Record<string, any>) {
     id: String(record.id || record.email || ''),
     email: String(record.email || record.id || '').trim().toLowerCase(),
     name: String(record.name || record.full_name || '').trim(),
+    phone: String(record.phone || '').trim(),
+    ...(record.user_id ? { userId: String(record.user_id) } : {}),
     role: 'admin',
-    isActive: record.is_active !== false,
+    isActive: record.is_active !== false && (record.provisioning_status == null || record.provisioning_status === 'complete'),
     createdAt: record.created_date || null,
     updatedAt: record.updated_date || null,
   };
@@ -208,6 +212,7 @@ export function registerAdminSettingsRoutes(app: Express) {
         id: OWNER_EMAIL,
         email: OWNER_EMAIL,
         name: 'HY3N account owner',
+        phone: '',
         role: 'owner',
         isActive: true,
         createdAt: null,
@@ -217,6 +222,26 @@ export function registerAdminSettingsRoutes(app: Express) {
     } catch (error) {
       console.error('[Admin settings] Failed to list administrator access:', error);
       response.status(503).json({ error: 'Administrator records are temporarily unavailable.' });
+    }
+  });
+
+  app.post('/api/admin/administrators', async (request: Request, response: Response) => {
+    const adminEmail = await ownerOnly(request, response);
+    if (!adminEmail) return;
+    try {
+      // Count even invalid authenticated submissions. No unauthenticated writes.
+      await claimAdministratorCreationAttempt(String(response.locals.administratorUid || adminEmail));
+      const input = administratorCreationInput(request.body);
+      const administrator = await createAdministrator(input, adminEmail);
+      response.status(201).json({ administrator });
+    } catch (error) {
+      if (error instanceof AdministratorCreationError) {
+        response.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      // Password-bearing SDK exceptions must never reach response/logging.
+      console.error('[Administrator creation] Operation unavailable.');
+      response.status(503).json({ error: 'Administrator creation is temporarily unavailable.', code: 'ADMINISTRATOR_CREATION_UNAVAILABLE' });
     }
   });
 
@@ -236,16 +261,14 @@ export function registerAdminSettingsRoutes(app: Express) {
     }
 
     try {
-      const access = await adminFirestore.set(ACCESS_COLLECTION, email, {
-        email,
-        name: name || null,
-        role: 'admin',
-        is_active: isActive,
-        updated_by: adminEmail,
-      });
+      const access = await setAdministratorAccess(email, name, isActive, adminEmail);
       response.json({ administrator: accessRecord(access) });
     } catch (error) {
-      console.error('[Admin settings] Failed to update administrator access:', error);
+      if (error instanceof AdministratorCreationError) {
+        response.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      console.error('[Admin settings] Failed to update administrator access.');
       response.status(503).json({ error: 'Administrator access could not be updated.' });
     }
   });
