@@ -434,7 +434,7 @@ export function registerAccountProfileRoutes(app: Express) {
       const storedContacts = profileContacts(existing);
       const contacts = assertedContacts({
         email: parsed.data.email || String(existing.email || ''),
-        phone: parsed.data.phone || String(storedContacts.phone || ''),
+        phone: parsed.data.phone || String(role === 'rider' ? storedContacts.phone || '' : existing.phone || existing.phone_number || ''),
       }, session);
       const fullName = requiredAccountFullName(
         parsed.data.fullName || existing.full_name || existing.name || existing.display_name,
