@@ -6,6 +6,7 @@ import {
   claimAccountContacts,
   normalizeAccountEmail,
   normalizeAccountPhone,
+  profileContacts,
 } from './accountContactClaims';
 import { ADMIN_COLLECTIONS, adminFirestore, getAdminAuth, getAdminDb } from './firebaseAdmin';
 import { requiredAccountFullName, requiredRiderIdentity, riderProfileCompletionMessage } from './riderIdentity';
@@ -426,9 +427,14 @@ export function registerAccountProfileRoutes(app: Express) {
         response.status(404).json({ success: false, code: 'PROFILE_NOT_FOUND', message: 'Your account profile was not found. Please sign in again.' });
         return;
       }
+      if (role === 'rider' && existing.user_id !== session.uid) {
+        response.status(409).json({ success: false, code: 'PROFILE_OWNERSHIP_CONFLICT', message: 'Your account profile needs a safe support review. Please contact HY3N Support.' });
+        return;
+      }
+      const storedContacts = profileContacts(existing);
       const contacts = assertedContacts({
         email: parsed.data.email || String(existing.email || ''),
-        phone: parsed.data.phone || String(existing.phone || existing.phone_number || ''),
+        phone: parsed.data.phone || String(storedContacts.phone || ''),
       }, session);
       const fullName = requiredAccountFullName(
         parsed.data.fullName || existing.full_name || existing.name || existing.display_name,
@@ -451,11 +457,31 @@ export function registerAccountProfileRoutes(app: Express) {
         response.status(400).json({ success: false, code: 'INVALID_PROFILE', message: riderProfileCompletionMessage() });
         return;
       }
+      if (role === 'rider') {
+        // Save Changes is an edit of this existing owned profile, not another
+        // registration. Old duplicate records must not block a name/no-op save.
+        // Every genuinely new contact still goes through the same uniqueness
+        // checks; never transfer or overwrite someone else's contact claim.
+        const changedContacts: { email?: string; phone?: string } = {};
+        if (normalizeAccountEmail(storedContacts.email) !== contacts.email) changedContacts.email = contacts.email;
+        if (normalizeAccountPhone(storedContacts.phone) !== contacts.phone) changedContacts.phone = contacts.phone;
+        const hasContactChange = Object.keys(changedContacts).length > 0;
+        if (hasContactChange) await claimAccountContacts({ ownerUid: session.uid, role, contacts: changedContacts });
+        const patch = {
+          full_name: riderIdentity!.fullName,
+          ...changedContacts,
+          ...(hasContactChange ? { contact_claimed_at: new Date().toISOString() } : {}),
+        };
+        // A field-only update preserves the newly uploaded photo and concurrent
+        // server-owned balances/counters; do not replay a whole profile snapshot
+        // or create an extra canonical/legacy document during a contact edit.
+        const updated = await adminFirestore.update(ADMIN_COLLECTIONS.RIDER_PROFILES, String(existing.id || session.uid), patch);
+        response.json({ success: true, profile: profileForResponse({ ...existing, ...updated }) });
+        return;
+      }
       await claimAccountContacts({ ownerUid: session.uid, role, contacts });
       const profile = await writeCanonicalProfile(role, session.uid, {
-        ...(role === 'rider'
-          ? { full_name: riderIdentity!.fullName }
-          : { full_name: fullName }),
+        full_name: fullName,
         email: contacts.email,
         phone: contacts.phone,
         contact_claimed_at: new Date().toISOString(),
